@@ -1237,10 +1237,9 @@ impl ClearingBook {
     ) -> Result<(), DeCcpError> {
         let statement = request.statement_digest()?;
         self.authorities.verify(&statement, approval, now)?;
-        // `admitted_at` is the signed earliest execution time. Consensus
-        // records the actual admission time below; requiring second-level
-        // equality would make a valid quorum approval expire during transport.
-        if request.admitted_at > now
+        // Requiring `admitted_at` to equal consensus time to the second would
+        // make a valid quorum approval expire during transport.
+        if !signed_time_has_arrived(request.admitted_at, now)
             || request.eligibility.valid_until < now
             || self.operation_used(&request.operation_id)
         {
@@ -1387,8 +1386,7 @@ impl ClearingBook {
             request.policy_digest,
         ]
         .contains(&ZERO)
-            || request.opened_at == 0
-            || request.opened_at != now
+            || !signed_time_has_arrived(request.opened_at, now)
             || self.operation_used(&request.operation_id)
             || self.cycles.contains_key(&id_key(&request.cycle_id))
         {
@@ -1404,7 +1402,7 @@ impl ClearingBook {
                 settlement_asset_id: request.settlement_asset_id,
                 policy_digest: request.policy_digest,
                 status: CycleStatus::Open,
-                opened_at: request.opened_at,
+                opened_at: now,
                 obligations: Vec::new(),
                 closed_proposal: None,
                 defmi_settlement_receipt: None,
@@ -2212,7 +2210,7 @@ impl ClearingBook {
             evidence.event_digest,
         ]
         .contains(&ZERO)
-            || evidence.observed_at > now
+            || !signed_time_has_arrived(evidence.observed_at, now)
             || self.operation_used(&operation_id)
             || self.defaults.contains_key(&id_key(&case_id))
         {
@@ -2441,6 +2439,14 @@ impl ClearingBook {
         }
         Ok(())
     }
+}
+
+/// The one rule for a time someone signed: it is set and consensus time has
+/// reached it. On a request the signed time is the earliest permitted
+/// execution, and consensus records when the effect actually happened; on
+/// evidence it is when the signer observed the event.
+fn signed_time_has_arrived(signed_at: u64, consensus_now: u64) -> bool {
+    signed_at > 0 && signed_at <= consensus_now
 }
 
 fn hold_shape_is_consistent(status: GuaranteeHoldStatus, bound: bool, receipted: bool) -> bool {

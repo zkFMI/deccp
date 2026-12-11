@@ -278,6 +278,43 @@ fn admission_uses_consensus_time_and_rejects_future_expired_or_replayed_requests
     assert_eq!(book.snapshot(), before);
 }
 
+#[test]
+fn cycle_opens_at_consensus_time_and_rejects_future_or_replayed_requests() {
+    let fixture = Fixture::new();
+    let mut book = new_book(&fixture, 100);
+    let request = OpenCycleRequest {
+        operation_id: id(18),
+        cycle_id: id(50),
+        mode: NettingMode::NetNet,
+        settlement_asset_id: id(70),
+        policy_digest: id(72),
+        opened_at: 100,
+    };
+    let approval = fixture.approval(request.statement_digest());
+
+    book.open_cycle(request.clone(), &approval, 101).unwrap();
+    assert_eq!(book.cycle(&request.cycle_id).unwrap().opened_at, 101);
+    let after = book.snapshot();
+    assert_eq!(
+        book.open_cycle(request.clone(), &approval, 102),
+        Err(DeCcpError::InvalidCycle)
+    );
+    assert_eq!(book.snapshot(), after);
+
+    let mut book = new_book(&fixture, 100);
+    let future = OpenCycleRequest {
+        opened_at: 101,
+        ..request
+    };
+    let approval = fixture.approval(future.statement_digest());
+    let before = book.snapshot();
+    assert_eq!(
+        book.open_cycle(future, &approval, 100),
+        Err(DeCcpError::InvalidCycle)
+    );
+    assert_eq!(book.snapshot(), before);
+}
+
 fn new_book(fixture: &Fixture, capital: u128) -> ClearingBook {
     ClearingBook::new(
         fixture.authorities.clone(),
