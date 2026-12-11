@@ -479,6 +479,147 @@ fn netting_is_conserving_quorum_approved_and_margin_bounded() {
 }
 
 #[test]
+fn margin_backs_a_closed_cycle_until_it_settles() {
+    let fixture = Fixture::new();
+    let mut book = new_book(&fixture, 500);
+    admit(&mut book, &fixture, admission(10, 20, 30, 50));
+    admit(&mut book, &fixture, admission(12, 21, 31, 50));
+    book.post_collateral(collateral(14, 40, 20, 100), &Defmi, 100)
+        .unwrap();
+    let statement = margin_approval_digest(&id(16), &id(20), 100, 0, 0);
+    book.set_margin(
+        MarginUpdate {
+            operation_id: id(16),
+            participant_id: id(20),
+            initial_margin: 100,
+            variation_margin: 0,
+            expected_sequence: 0,
+        },
+        &fixture.approval(statement),
+        100,
+    )
+    .unwrap();
+    // Two cycles, each with the same payer owing 100 of risk.
+    for (operation, cycle, obligation) in [(18, 50, 60), (19, 51, 61)] {
+        let open = OpenCycleRequest {
+            operation_id: id(operation),
+            cycle_id: id(cycle),
+            mode: NettingMode::NetNet,
+            settlement_asset_id: id(70),
+            policy_digest: id(72),
+            opened_at: 100,
+            valid_until: 200,
+        };
+        let approval = fixture.approval(open.statement_digest());
+        book.open_cycle(open, &approval, 100).unwrap();
+        book.submit_obligation(
+            ClearingObligation {
+                operation_id: id(obligation + 20),
+                obligation_id: id(obligation),
+                cycle_id: id(cycle),
+                payer_id: id(20),
+                payee_id: id(21),
+                asset_id: id(70),
+                amount: 100,
+                risk_value: 100,
+                zkpi_digest: id(73),
+            },
+            &Instructions,
+            100,
+        )
+        .unwrap();
+    }
+    // Both proposals are within margin while neither cycle is closed.
+    let first = book.prepare_close(&id(50)).unwrap();
+    let second = book.prepare_close(&id(51)).unwrap();
+    book.commit_close(first.clone(), &fixture.approval(first.proposal_digest), 110)
+        .unwrap();
+
+    // The first cycle's 100 stays against the margin until DeFMI settles it:
+    // the second cannot close on the same collateral, approved or not.
+    let closed = book.snapshot();
+    assert_eq!(
+        book.prepare_close(&id(51)),
+        Err(DeCcpError::InsufficientMargin)
+    );
+    assert_eq!(
+        book.commit_close(
+            second.clone(),
+            &fixture.approval(second.proposal_digest),
+            110
+        ),
+        Err(DeCcpError::InsufficientMargin)
+    );
+    assert_eq!(book.snapshot(), closed);
+
+    // Nor can a margin update release what the closed cycle still needs.
+    let lowered = MarginUpdate {
+        operation_id: id(17),
+        participant_id: id(20),
+        initial_margin: 99,
+        variation_margin: 0,
+        expected_sequence: 1,
+    };
+    assert_eq!(
+        book.set_margin(
+            lowered.clone(),
+            &fixture.approval(lowered.statement_digest()),
+            110
+        ),
+        Err(DeCcpError::InsufficientMargin)
+    );
+    assert_eq!(book.snapshot(), closed);
+
+    // A restored book whose cycle lists that obligation twice would net it
+    // twice; the structural check refuses it.
+    let mut doubled = closed.clone();
+    doubled
+        .cycles
+        .values_mut()
+        .for_each(|cycle| cycle.obligations.push(cycle.obligations[0]));
+    assert_eq!(
+        ClearingBook::restore_authenticated(doubled).map(|_| ()),
+        Err(DeCcpError::InvalidState)
+    );
+    // Nor one whose closed cycle carries a proposal its obligations do not
+    // net to: settlement would be recorded against whatever digest it held.
+    let mut rewritten = closed.clone();
+    for cycle in rewritten.cycles.values_mut() {
+        if let Some(proposal) = cycle.closed_proposal.as_mut() {
+            proposal.legs[0].amount += 1;
+        }
+    }
+    assert_eq!(
+        ClearingBook::restore_authenticated(rewritten).map(|_| ()),
+        Err(DeCcpError::InvalidState)
+    );
+    assert_eq!(
+        ClearingBook::restore_authenticated(closed.clone()),
+        Ok(book.clone())
+    );
+
+    book.record_cycle_settlement(
+        &id(50),
+        first.proposal_digest,
+        DefmiSettlementReceipt {
+            receipt_digest: id(75),
+            context_digest: first.proposal_digest,
+            finalized_at: 115,
+        },
+        &Defmi,
+        115,
+    )
+    .unwrap();
+    assert_eq!(book.prepare_close(&id(51)).unwrap(), second);
+    book.commit_close(
+        second.clone(),
+        &fixture.approval(second.proposal_digest),
+        120,
+    )
+    .unwrap();
+}
+
+#[test]
 fn gross_gross_mode_preserves_each_leg_and_requires_gross_margin() {
     let fixture = Fixture::new();
     let mut book = new_book(&fixture, 500);

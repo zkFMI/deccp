@@ -1103,14 +1103,16 @@ impl ClearingBook {
                     cycle.closed_proposal.is_none() && cycle.defmi_settlement_receipt.is_none()
                 }
                 CycleStatus::Closed => {
-                    cycle.closed_proposal.is_some() && cycle.defmi_settlement_receipt.is_none()
+                    self.closed_as_netted(cycle)? && cycle.defmi_settlement_receipt.is_none()
                 }
                 CycleStatus::Settled => {
-                    cycle.closed_proposal.is_some() && cycle.defmi_settlement_receipt.is_some()
+                    self.closed_as_netted(cycle)? && cycle.defmi_settlement_receipt.is_some()
                 }
             };
             if key != &id_key(&cycle.cycle_id)
                 || !consistent
+                || cycle.obligations.iter().collect::<BTreeSet<_>>().len()
+                    != cycle.obligations.len()
                 || cycle.obligations.iter().any(|obligation| {
                     self.obligations
                         .get(&id_key(obligation))
@@ -1357,6 +1359,9 @@ impl ClearingBook {
         if self.eligible_collateral(&request.participant_id, now)? < required {
             return Err(DeCcpError::InsufficientCollateral);
         }
+        if required < self.unsettled_risk(&id_key(&request.participant_id))? {
+            return Err(DeCcpError::InsufficientMargin);
+        }
         let account = self
             .margins
             .get_mut(&id_key(&request.participant_id))
@@ -1445,6 +1450,30 @@ impl ClearingBook {
         self.consume_operation(&operation)
     }
 
+    fn closed_as_netted(&self, cycle: &NettingCycle) -> Result<bool, DeCcpError> {
+        Ok(!cycle.obligations.is_empty()
+            && cycle.closed_proposal.as_ref() == Some(&self.net_cycle(cycle)?))
+    }
+
+    /// Risk a participant carries on cycles that are closed and not yet
+    /// settled. It stays against the participant's margin until DeFMI settles
+    /// the cycle: neither a later close nor a margin update may count the
+    /// same collateral again.
+    fn unsettled_risk(&self, participant_key: &str) -> Result<u128, DeCcpError> {
+        self.cycles
+            .values()
+            .filter(|cycle| cycle.status == CycleStatus::Closed)
+            .filter_map(|cycle| {
+                cycle
+                    .closed_proposal
+                    .as_ref()?
+                    .risk_debits
+                    .get(participant_key)
+            })
+            .try_fold(0_u128, |total, debit| total.checked_add(*debit))
+            .ok_or(DeCcpError::ArithmeticOverflow)
+    }
+
     pub fn prepare_close(&self, cycle_id: &Identifier) -> Result<NettingProposal, DeCcpError> {
         let cycle = self
             .cycles
@@ -1453,6 +1482,28 @@ impl ClearingBook {
         if cycle.status != CycleStatus::Open || cycle.obligations.is_empty() {
             return Err(DeCcpError::CycleNotOpen);
         }
+        let proposal = self.net_cycle(cycle)?;
+        for (participant_key, debit) in &proposal.risk_debits {
+            let margin = self
+                .margins
+                .get(participant_key)
+                .ok_or(DeCcpError::UnknownParticipant)?;
+            let committed = self
+                .unsettled_risk(participant_key)?
+                .checked_add(*debit)
+                .ok_or(DeCcpError::ArithmeticOverflow)?;
+            if margin.encumbered_collateral < committed {
+                return Err(DeCcpError::InsufficientMargin);
+            }
+        }
+        Ok(proposal)
+    }
+
+    /// The legs and risk debits a cycle's obligations net to. They follow
+    /// from the cycle and its obligations alone, so the proposal a closed
+    /// cycle carries can be recomputed whenever the book is checked.
+    fn net_cycle(&self, cycle: &NettingCycle) -> Result<NettingProposal, DeCcpError> {
+        let cycle_id = &cycle.cycle_id;
         let mut obligations = cycle
             .obligations
             .iter()
@@ -1581,17 +1632,10 @@ impl ClearingBook {
                 })
                 .collect()
         };
-        let mut risk_debits = BTreeMap::new();
-        for (participant, debit) in risk_debits_by_id {
-            let margin = self
-                .margins
-                .get(&id_key(&participant))
-                .ok_or(DeCcpError::UnknownParticipant)?;
-            if margin.encumbered_collateral < debit {
-                return Err(DeCcpError::InsufficientMargin);
-            }
-            risk_debits.insert(id_key(&participant), debit);
-        }
+        let risk_debits: BTreeMap<String, u128> = risk_debits_by_id
+            .into_iter()
+            .map(|(participant, debit)| (id_key(&participant), debit))
+            .collect();
         let proposal_digest =
             netting_proposal_digest(cycle_id, cycle.mode, &obligation_root, &legs, &risk_debits);
         Ok(NettingProposal {
