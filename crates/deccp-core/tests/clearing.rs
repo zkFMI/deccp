@@ -249,7 +249,12 @@ fn admission_uses_consensus_time_and_rejects_future_expired_or_replayed_requests
 
     book.admit_participant(request.clone(), &Eligibility, &approval, &Defmi, 101)
         .unwrap();
-    assert_eq!(book.participant(&request.participant_id).unwrap().admitted_at, 101);
+    assert_eq!(
+        book.participant(&request.participant_id)
+            .unwrap()
+            .admitted_at,
+        101
+    );
     let after = book.snapshot();
     assert_eq!(
         book.admit_participant(request, &Eligibility, &approval, &Defmi, 102),
@@ -279,7 +284,7 @@ fn admission_uses_consensus_time_and_rejects_future_expired_or_replayed_requests
 }
 
 #[test]
-fn cycle_opens_at_consensus_time_and_rejects_future_or_replayed_requests() {
+fn cycle_opens_at_consensus_time_and_rejects_future_lapsed_or_replayed_requests() {
     let fixture = Fixture::new();
     let mut book = new_book(&fixture, 100);
     let request = OpenCycleRequest {
@@ -289,6 +294,7 @@ fn cycle_opens_at_consensus_time_and_rejects_future_or_replayed_requests() {
         settlement_asset_id: id(70),
         policy_digest: id(72),
         opened_at: 100,
+        valid_until: 110,
     };
     let approval = fixture.approval(request.statement_digest());
 
@@ -313,6 +319,24 @@ fn cycle_opens_at_consensus_time_and_rejects_future_or_replayed_requests() {
         Err(DeCcpError::InvalidCycle)
     );
     assert_eq!(book.snapshot(), before);
+
+    // The approval lapses, and the lapse it names cannot be moved.
+    let approval = fixture.approval(request.statement_digest());
+    assert_eq!(
+        book.open_cycle(request.clone(), &approval, 111),
+        Err(DeCcpError::InvalidCycle)
+    );
+    let extended = OpenCycleRequest {
+        valid_until: 120,
+        ..request.clone()
+    };
+    assert_eq!(
+        book.open_cycle(extended, &approval, 111),
+        Err(DeCcpError::InvalidQuorumApproval)
+    );
+    assert_eq!(book.snapshot(), before);
+    book.open_cycle(request.clone(), &approval, 110).unwrap();
+    assert_eq!(book.cycle(&request.cycle_id).unwrap().opened_at, 110);
 }
 
 fn new_book(fixture: &Fixture, capital: u128) -> ClearingBook {
@@ -371,8 +395,15 @@ fn netting_is_conserving_quorum_approved_and_margin_bounded() {
         )
         .unwrap();
     }
-    let open_statement =
-        open_cycle_approval_digest(&id(18), &id(50), NettingMode::NetNet, &id(70), &id(72), 100);
+    let open_statement = open_cycle_approval_digest(
+        &id(18),
+        &id(50),
+        NettingMode::NetNet,
+        &id(70),
+        &id(72),
+        100,
+        200,
+    );
     book.open_cycle(
         OpenCycleRequest {
             operation_id: id(18),
@@ -381,6 +412,7 @@ fn netting_is_conserving_quorum_approved_and_margin_bounded() {
             settlement_asset_id: id(70),
             policy_digest: id(72),
             opened_at: 100,
+            valid_until: 200,
         },
         &fixture.approval(open_statement),
         100,
@@ -478,6 +510,7 @@ fn gross_gross_mode_preserves_each_leg_and_requires_gross_margin() {
         &id(70),
         &id(72),
         100,
+        200,
     );
     book.open_cycle(
         OpenCycleRequest {
@@ -487,6 +520,7 @@ fn gross_gross_mode_preserves_each_leg_and_requires_gross_margin() {
             settlement_asset_id: id(70),
             policy_digest: id(72),
             opened_at: 100,
+            valid_until: 200,
         },
         &fixture.approval(open_statement),
         100,
@@ -751,6 +785,60 @@ fn confidential_guarantees_use_commitment_cas_without_opening_amounts() {
 }
 
 #[test]
+fn default_declaration_executes_after_its_approval_until_it_lapses() {
+    let fixture = Fixture::new();
+    let mut book = new_book(&fixture, 100);
+    admit(&mut book, &fixture, admission(10, 20, 30, 40));
+    let evidence = DefaultEvidence {
+        event_id: id(60),
+        source_id: id(61),
+        participant_id: id(20),
+        event_digest: id(62),
+        observed_at: 110,
+    };
+    let approval = fixture.approval(default_declaration_approval_digest(
+        &id(16),
+        &id(63),
+        &evidence,
+        130,
+    ));
+    let before = book.snapshot();
+
+    // Before the observation, after the lapse, and under a later lapse than
+    // the one that was approved.
+    for (valid_until, now, refusal) in [
+        (130, 109, DeCcpError::InvalidDefault),
+        (130, 131, DeCcpError::InvalidDefault),
+        (140, 131, DeCcpError::InvalidQuorumApproval),
+    ] {
+        assert_eq!(
+            book.declare_default(
+                id(16),
+                id(63),
+                evidence.clone(),
+                valid_until,
+                &approval,
+                now
+            ),
+            Err(refusal)
+        );
+        assert_eq!(book.snapshot(), before);
+    }
+
+    // The approvers cannot know which second a block will carry: any second
+    // in the interval executes it, and that second is the one recorded.
+    book.declare_default(id(16), id(63), evidence.clone(), 130, &approval, 127)
+        .unwrap();
+    assert_eq!(book.default_case(&id(63)).unwrap().declared_at, 127);
+    let after = book.snapshot();
+    assert_eq!(
+        book.declare_default(id(16), id(63), evidence, 130, &approval, 128),
+        Err(DeCcpError::InvalidDefault)
+    );
+    assert_eq!(book.snapshot(), after);
+}
+
+#[test]
 fn default_waterfall_draws_margin_then_member_funds_then_ccp_capital() {
     let fixture = Fixture::new();
     let mut book = new_book(&fixture, 100);
@@ -778,9 +866,16 @@ fn default_waterfall_draws_margin_then_member_funds_then_ccp_capital() {
         event_digest: id(62),
         observed_at: 110,
     };
-    let statement = default_declaration_approval_digest(&id(16), &id(63), &evidence, 120);
-    book.declare_default(id(16), id(63), evidence, &fixture.approval(statement), 120)
-        .unwrap();
+    let statement = default_declaration_approval_digest(&id(16), &id(63), &evidence, 130);
+    book.declare_default(
+        id(16),
+        id(63),
+        evidence,
+        130,
+        &fixture.approval(statement),
+        120,
+    )
+    .unwrap();
     let resolution = book.prepare_default_resolution(&id(63), 250).unwrap();
     assert_eq!(
         resolution
@@ -899,9 +994,9 @@ fn defaulted_guarantor_cannot_reserve_and_expired_hold_cannot_be_claimed() {
         &id(17),
         &id(83),
         &evidence,
-        160,
+        170,
     ));
-    book.declare_default(id(17), id(83), evidence, &approval, 160)
+    book.declare_default(id(17), id(83), evidence, 170, &approval, 160)
         .unwrap();
     let mut late = reservation(18, 84, 500);
     late.expected_facility_sequence = 1;

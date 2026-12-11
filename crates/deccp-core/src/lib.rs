@@ -540,6 +540,7 @@ pub struct OpenCycleRequest {
     pub settlement_asset_id: Identifier,
     pub policy_digest: Digest32,
     pub opened_at: u64,
+    pub valid_until: u64,
 }
 
 impl OpenCycleRequest {
@@ -551,6 +552,7 @@ impl OpenCycleRequest {
             &self.settlement_asset_id,
             &self.policy_digest,
             self.opened_at,
+            self.valid_until,
         )
     }
 }
@@ -1239,8 +1241,7 @@ impl ClearingBook {
         self.authorities.verify(&statement, approval, now)?;
         // Requiring `admitted_at` to equal consensus time to the second would
         // make a valid quorum approval expire during transport.
-        if !signed_time_has_arrived(request.admitted_at, now)
-            || request.eligibility.valid_until < now
+        if !executes_within(request.admitted_at, request.eligibility.valid_until, now)
             || self.operation_used(&request.operation_id)
         {
             return Err(DeCcpError::ReplayOrStaleOperation);
@@ -1386,7 +1387,7 @@ impl ClearingBook {
             request.policy_digest,
         ]
         .contains(&ZERO)
-            || !signed_time_has_arrived(request.opened_at, now)
+            || !executes_within(request.opened_at, request.valid_until, now)
             || self.operation_used(&request.operation_id)
             || self.cycles.contains_key(&id_key(&request.cycle_id))
         {
@@ -2198,6 +2199,7 @@ impl ClearingBook {
         operation_id: Identifier,
         case_id: Identifier,
         evidence: DefaultEvidence,
+        valid_until: u64,
         approval: &QuorumApproval,
         now: u64,
     ) -> Result<(), DeCcpError> {
@@ -2210,26 +2212,15 @@ impl ClearingBook {
             evidence.event_digest,
         ]
         .contains(&ZERO)
-            || !signed_time_has_arrived(evidence.observed_at, now)
+            || !executes_within(evidence.observed_at, valid_until, now)
             || self.operation_used(&operation_id)
             || self.defaults.contains_key(&id_key(&case_id))
         {
             return Err(DeCcpError::InvalidDefault);
         }
         self.active_participant(&evidence.participant_id, now)?;
-        let statement = digest_fields(
-            b"DECCP:DECLARE-DEFAULT:v1",
-            &[
-                &operation_id,
-                &case_id,
-                &evidence.event_id,
-                &evidence.source_id,
-                &evidence.participant_id,
-                &evidence.event_digest,
-                &evidence.observed_at.to_be_bytes(),
-                &now.to_be_bytes(),
-            ],
-        );
+        let statement =
+            default_declaration_approval_digest(&operation_id, &case_id, &evidence, valid_until);
         self.authorities.verify(&statement, approval, now)?;
         self.participants
             .get_mut(&id_key(&evidence.participant_id))
@@ -2447,6 +2438,14 @@ impl ClearingBook {
 /// evidence it is when the signer observed the event.
 fn signed_time_has_arrived(signed_at: u64, consensus_now: u64) -> bool {
     signed_at > 0 && signed_at <= consensus_now
+}
+
+/// When an approved request may execute: from the time it was signed until it
+/// lapses. An approval binds both ends and never consensus time itself, which
+/// no signer knows in advance; without the upper end whoever holds an
+/// approval could use it at a time of their choosing.
+fn executes_within(signed_at: u64, valid_until: u64, consensus_now: u64) -> bool {
+    signed_time_has_arrived(signed_at, consensus_now) && consensus_now <= valid_until
 }
 
 fn hold_shape_is_consistent(status: GuaranteeHoldStatus, bound: bool, receipted: bool) -> bool {
@@ -2706,6 +2705,7 @@ pub fn open_cycle_approval_digest(
     settlement_asset_id: &Identifier,
     policy_digest: &Digest32,
     opened_at: u64,
+    valid_until: u64,
 ) -> Digest32 {
     digest_fields(
         b"DECCP:OPEN-CYCLE:v1",
@@ -2716,6 +2716,7 @@ pub fn open_cycle_approval_digest(
             settlement_asset_id,
             policy_digest,
             &opened_at.to_be_bytes(),
+            &valid_until.to_be_bytes(),
         ],
     )
 }
@@ -2724,7 +2725,7 @@ pub fn default_declaration_approval_digest(
     operation_id: &Identifier,
     case_id: &Identifier,
     evidence: &DefaultEvidence,
-    now: u64,
+    valid_until: u64,
 ) -> Digest32 {
     digest_fields(
         b"DECCP:DECLARE-DEFAULT:v1",
@@ -2736,7 +2737,7 @@ pub fn default_declaration_approval_digest(
             &evidence.participant_id,
             &evidence.event_digest,
             &evidence.observed_at.to_be_bytes(),
-            &now.to_be_bytes(),
+            &valid_until.to_be_bytes(),
         ],
     )
 }
