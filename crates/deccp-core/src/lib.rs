@@ -1237,7 +1237,13 @@ impl ClearingBook {
     ) -> Result<(), DeCcpError> {
         let statement = request.statement_digest()?;
         self.authorities.verify(&statement, approval, now)?;
-        if request.admitted_at != now || self.operation_used(&request.operation_id) {
+        // `admitted_at` is the signed earliest execution time. Consensus
+        // records the actual admission time below; requiring second-level
+        // equality would make a valid quorum approval expire during transport.
+        if request.admitted_at > now
+            || request.eligibility.valid_until < now
+            || self.operation_used(&request.operation_id)
+        {
             return Err(DeCcpError::ReplayOrStaleOperation);
         }
         let verified = verifier

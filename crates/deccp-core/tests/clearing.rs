@@ -240,6 +240,44 @@ fn admit(book: &mut ClearingBook, fixture: &Fixture, request: ParticipantAdmissi
         .unwrap();
 }
 
+#[test]
+fn admission_uses_consensus_time_and_rejects_future_expired_or_replayed_requests() {
+    let fixture = Fixture::new();
+    let mut book = new_book(&fixture, 100);
+    let request = admission(10, 20, 30, 40);
+    let approval = fixture.approval(request.statement_digest().unwrap());
+
+    book.admit_participant(request.clone(), &Eligibility, &approval, &Defmi, 101)
+        .unwrap();
+    assert_eq!(book.participant(&request.participant_id).unwrap().admitted_at, 101);
+    let after = book.snapshot();
+    assert_eq!(
+        book.admit_participant(request, &Eligibility, &approval, &Defmi, 102),
+        Err(DeCcpError::ReplayOrStaleOperation)
+    );
+    assert_eq!(book.snapshot(), after);
+
+    let mut book = new_book(&fixture, 100);
+    let mut future = admission(11, 21, 31, 40);
+    future.admitted_at = 101;
+    let approval = fixture.approval(future.statement_digest().unwrap());
+    let before = book.snapshot();
+    assert_eq!(
+        book.admit_participant(future, &Eligibility, &approval, &Defmi, 100),
+        Err(DeCcpError::ReplayOrStaleOperation)
+    );
+    assert_eq!(book.snapshot(), before);
+
+    let mut expired = admission(12, 22, 32, 40);
+    expired.eligibility.valid_until = 100;
+    let approval = fixture.approval(expired.statement_digest().unwrap());
+    assert_eq!(
+        book.admit_participant(expired, &Eligibility, &approval, &Defmi, 101),
+        Err(DeCcpError::ReplayOrStaleOperation)
+    );
+    assert_eq!(book.snapshot(), before);
+}
+
 fn new_book(fixture: &Fixture, capital: u128) -> ClearingBook {
     ClearingBook::new(
         fixture.authorities.clone(),
