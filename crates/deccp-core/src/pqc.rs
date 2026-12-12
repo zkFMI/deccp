@@ -14,20 +14,22 @@ use zkfmi_crypto::{
     },
 };
 
-const COLLATERAL_CTX_DOMAIN: &[u8] = b"DECCP:PQC-COLLATERAL-LOCK:v1";
+const COLLATERAL_CTX_DOMAIN: &[u8] = b"DECCP:PQC-COLLATERAL-LOCK:v2";
 const EXPOSURE_CTX_DOMAIN: &[u8] = b"DECCP:PQC-NET-EXPOSURE:v1";
-const OUTPUT_LEG_OFFSET: u32 = 0x8000_0000;
+pub(crate) const OUTPUT_LEG_OFFSET: u32 = 0x8000_0000;
 
 pub fn collateral_context(
     clearing_book_id: Identifier,
     member_id: Identifier,
     lot_id: Identifier,
+    defmi_lock_id: Identifier,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(COLLATERAL_CTX_DOMAIN);
     hash.update(clearing_book_id);
     hash.update(member_id);
     hash.update(lot_id);
+    hash.update(defmi_lock_id);
     hash.finalize().into()
 }
 
@@ -45,16 +47,38 @@ pub fn exposure_context(
 }
 
 /// Canonical context parameters required by a verifier to bind a collateral
-/// coverage proof to a specific clearing book, member, and lot identifiers.
+/// coverage proof to a specific clearing book, member, lot, and DeFMI lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CollateralCoverageBinding {
     pub clearing_book_id: Identifier,
     pub member_id: Identifier,
     pub collateral_lot_id: Identifier,
+    pub defmi_lock_id: Identifier,
     pub margin_lot_id: Identifier,
     pub excess_lot_id: Identifier,
     pub expected_collateral: HashCommitment,
     pub expected_margin: HashCommitment,
+}
+
+/// Blinding factors allowing [`crate::ClearingBook::post_collateral_for_policy`]
+/// to derive expected collateral and margin commitments directly from the
+/// authenticated [`crate::CollateralLot`], DeFMI lock, and margin account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CollateralCoverageOpenings {
+    pub clearing_book_id: Identifier,
+    pub margin_lot_id: Identifier,
+    pub excess_lot_id: Identifier,
+    pub collateral_salt: [u8; zkfmi_crypto::commitment::OPENING_SALT_BYTES],
+    pub margin_salt: [u8; zkfmi_crypto::commitment::OPENING_SALT_BYTES],
+}
+
+/// Blinding factors allowing [`crate::ClearingBook::prepare_close_for_policy`]
+/// to derive expected input/output commitments directly from the authenticated
+/// cycle obligations and netted settlement legs (+ netted offset when gross > net).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NettingConservationOpenings {
+    pub input_salts: Vec<[u8; zkfmi_crypto::commitment::OPENING_SALT_BYTES]>,
+    pub output_salts: Vec<[u8; zkfmi_crypto::commitment::OPENING_SALT_BYTES]>,
 }
 
 /// PQC proof that a member's locked collateral covers a committed margin obligation
@@ -76,6 +100,7 @@ impl PqcCollateralCoverageProof {
         clearing_book_id: Identifier,
         member_id: Identifier,
         collateral_lot_id: Identifier,
+        defmi_lock_id: Identifier,
         collateral: AmountOpening,
         margin_lot_id: Identifier,
         required_margin: AmountOpening,
@@ -85,6 +110,7 @@ impl PqcCollateralCoverageProof {
         if clearing_book_id == ZERO
             || member_id == ZERO
             || collateral_lot_id == ZERO
+            || defmi_lock_id == ZERO
             || margin_lot_id == ZERO
             || excess_lot_id == ZERO
         {
@@ -93,9 +119,12 @@ impl PqcCollateralCoverageProof {
         policy
             .require_proof_security(ProofSecurity::PostQuantum)
             .map_err(|_| DeCcpError::InvalidCollateral)?;
-        let collateral_ctx = collateral_context(clearing_book_id, member_id, collateral_lot_id);
-        let margin_ctx = collateral_context(clearing_book_id, member_id, margin_lot_id);
-        let excess_ctx = collateral_context(clearing_book_id, member_id, excess_lot_id);
+        let collateral_ctx =
+            collateral_context(clearing_book_id, member_id, collateral_lot_id, defmi_lock_id);
+        let margin_ctx =
+            collateral_context(clearing_book_id, member_id, margin_lot_id, defmi_lock_id);
+        let excess_ctx =
+            collateral_context(clearing_book_id, member_id, excess_lot_id, defmi_lock_id);
         let stmt = DifferenceStatement {
             policy: policy.clone(),
             before: CommittedValue::new(
@@ -141,6 +170,7 @@ impl PqcCollateralCoverageProof {
         if binding.clearing_book_id == ZERO
             || binding.member_id == ZERO
             || binding.collateral_lot_id == ZERO
+            || binding.defmi_lock_id == ZERO
             || binding.margin_lot_id == ZERO
             || binding.excess_lot_id == ZERO
         {
@@ -156,16 +186,19 @@ impl PqcCollateralCoverageProof {
             binding.clearing_book_id,
             binding.member_id,
             binding.collateral_lot_id,
+            binding.defmi_lock_id,
         );
         let expected_margin_ctx = collateral_context(
             binding.clearing_book_id,
             binding.member_id,
             binding.margin_lot_id,
+            binding.defmi_lock_id,
         );
         let expected_excess_ctx = collateral_context(
             binding.clearing_book_id,
             binding.member_id,
             binding.excess_lot_id,
+            binding.defmi_lock_id,
         );
         if self.collateral.object_context != expected_collateral_ctx
             || self.collateral.commitment != binding.expected_collateral.0.to_vec()
@@ -359,11 +392,13 @@ mod tests {
         };
         let book = [0x01; 32];
         let member = [0x02; 32];
+        let lock_id = [0x44; 32];
         let cov = PqcCollateralCoverageProof::prove(
             policy.clone(),
             book,
             member,
             [0x10; 32],
+            lock_id,
             AmountOpening::generate(500).unwrap(),
             [0x11; 32],
             AmountOpening::generate(320).unwrap(),
@@ -375,6 +410,7 @@ mod tests {
             clearing_book_id: book,
             member_id: member,
             collateral_lot_id: [0x10; 32],
+            defmi_lock_id: lock_id,
             margin_lot_id: [0x11; 32],
             excess_lot_id: [0x12; 32],
             expected_collateral: HashCommitment(cov.collateral.commitment.clone().try_into().unwrap()),
@@ -382,10 +418,13 @@ mod tests {
         };
         cov.verify(&policy, &binding).unwrap();
 
-        // Swapping member or lot ID must fail.
+        // Swapping member or DeFMI lock ID must fail.
         let mut wrong_member = binding;
         wrong_member.member_id = [0x99; 32];
         assert!(cov.verify(&policy, &wrong_member).is_err());
+        let mut wrong_lock = binding;
+        wrong_lock.defmi_lock_id = [0x88; 32];
+        assert!(cov.verify(&policy, &wrong_lock).is_err());
 
         let cycle = [0x09; 32];
         let net = PqcNettingConservationProof::prove(

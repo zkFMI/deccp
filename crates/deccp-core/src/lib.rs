@@ -1391,10 +1391,27 @@ impl ClearingBook {
         {
             return Err(DeCcpError::InvalidCollateral);
         }
-        self.post_collateral_unchecked_policy(lot, defmi, now)
+        self.verify_and_admit_collateral_lot(lot, defmi, now)
     }
 
-    fn post_collateral_unchecked_policy<P: DeFmiPort>(
+    fn resolve_effective_policy<'a>(
+        &'a self,
+        caller_policy: Option<&'a zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+    ) -> Result<Option<&'a zkfmi_crypto::mode::DeploymentCryptoPolicy>, DeCcpError> {
+        match (self.deployment_crypto_policy.as_ref(), caller_policy) {
+            (Some(book), Some(caller)) => {
+                if book != caller {
+                    return Err(DeCcpError::InvalidCollateral);
+                }
+                Ok(Some(book))
+            }
+            (Some(book), None) => Ok(Some(book)),
+            (None, Some(caller)) => Ok(Some(caller)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn verify_and_admit_collateral_lot<P: DeFmiPort>(
         &mut self,
         lot: CollateralLot,
         defmi: &P,
@@ -1429,28 +1446,102 @@ impl ClearingBook {
         self.consume_operation(&operation)
     }
 
-    /// Policy-enforcing collateral posting entrypoint: under `PqcMode::On`,
-    /// requires a verified `PqcCollateralCoverageProof` bound to this book,
-    /// member, and collateral lot before admitting the lot.
+    /// Policy-enforcing collateral posting entrypoint: refuses any caller policy
+    /// that disagrees with the book's deployment policy, and under `PqcMode::On`
+    /// derives expected collateral and margin commitments directly from the
+    /// authenticated lot, DeFMI lock, existing eligible collateral, and member
+    /// margin account before admitting the lot.
     pub fn post_collateral_for_policy<P: DeFmiPort>(
         &mut self,
         policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
         lot: CollateralLot,
         defmi: &P,
-        pqc_coverage: Option<(&pqc::PqcCollateralCoverageProof, &pqc::CollateralCoverageBinding)>,
+        pqc_coverage: Option<(&pqc::PqcCollateralCoverageProof, &pqc::CollateralCoverageOpenings)>,
         now: u64,
     ) -> Result<(), DeCcpError> {
-        if let Some(active) = policy
-            .or(self.deployment_crypto_policy.as_ref())
+        let active_policy = self.resolve_effective_policy(policy)?.cloned();
+        lot.validate()?;
+        self.active_participant(&lot.owner_id, now)?;
+        defmi
+            .verify_collateral_lock(&lot, now)
+            .map_err(DeCcpError::DeFmiEvidenceRejected)?;
+        if self.operation_used(&lot.operation_id) {
+            return Err(DeCcpError::ReplayOrStaleOperation);
+        }
+        if lot.valid_until < now {
+            return Err(DeCcpError::InvalidCollateral);
+        }
+        if lot.defmi_lock_id == self.ccp_capital_defmi_lock_id
+            || self
+                .participants
+                .values()
+                .any(|participant| participant.default_fund_defmi_lock_id == lot.defmi_lock_id)
+            || self
+                .collateral
+                .values()
+                .any(|existing| existing.defmi_lock_id == lot.defmi_lock_id)
+            || self.collateral.contains_key(&id_key(&lot.lot_id))
+        {
+            return Err(DeCcpError::DuplicateDeFmiReference);
+        }
+        if let Some(active) = active_policy
+            .as_ref()
             .filter(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
         {
-            let (proof, binding) = pqc_coverage.ok_or(DeCcpError::InvalidCollateral)?;
-            if binding.member_id != lot.owner_id || binding.collateral_lot_id != lot.lot_id {
-                return Err(DeCcpError::InvalidCollateral);
-            }
-            proof.verify(active, binding)?;
+            let (proof, openings) = pqc_coverage.ok_or(DeCcpError::InvalidCollateral)?;
+            let existing_eligible = self.eligible_collateral(&lot.owner_id, now)?;
+            let total_eligible = existing_eligible
+                .checked_add(lot.eligible_value()?)
+                .ok_or(DeCcpError::ArithmeticOverflow)?;
+            let total_eligible_u64 =
+                u64::try_from(total_eligible).map_err(|_| DeCcpError::ArithmeticOverflow)?;
+            let required_margin = self
+                .margins
+                .get(&id_key(&lot.owner_id))
+                .map(MarginAccount::required)
+                .transpose()?
+                .unwrap_or(0);
+            let required_margin_u64 =
+                u64::try_from(required_margin).map_err(|_| DeCcpError::ArithmeticOverflow)?;
+            let collateral_ctx = pqc::collateral_context(
+                openings.clearing_book_id,
+                lot.owner_id,
+                lot.lot_id,
+                lot.defmi_lock_id,
+            );
+            let margin_ctx = pqc::collateral_context(
+                openings.clearing_book_id,
+                lot.owner_id,
+                openings.margin_lot_id,
+                lot.defmi_lock_id,
+            );
+            let expected_collateral = zkfmi_crypto::pqc_proof::AmountOpening::new(
+                total_eligible_u64,
+                zkfmi_crypto::commitment::HashOpening::from_secret_bytes(openings.collateral_salt),
+            )
+            .commit(active, &collateral_ctx)
+            .map_err(|_| DeCcpError::InvalidCollateral)?;
+            let expected_margin = zkfmi_crypto::pqc_proof::AmountOpening::new(
+                required_margin_u64,
+                zkfmi_crypto::commitment::HashOpening::from_secret_bytes(openings.margin_salt),
+            )
+            .commit(active, &margin_ctx)
+            .map_err(|_| DeCcpError::InvalidCollateral)?;
+            let binding = pqc::CollateralCoverageBinding {
+                clearing_book_id: openings.clearing_book_id,
+                member_id: lot.owner_id,
+                collateral_lot_id: lot.lot_id,
+                defmi_lock_id: lot.defmi_lock_id,
+                margin_lot_id: openings.margin_lot_id,
+                excess_lot_id: openings.excess_lot_id,
+                expected_collateral,
+                expected_margin,
+            };
+            proof.verify(active, &binding)?;
         }
-        self.post_collateral_unchecked_policy(lot, defmi, now)
+        let operation = lot.operation_id;
+        self.collateral.insert(id_key(&lot.lot_id), lot);
+        self.consume_operation(&operation)
     }
 
     pub fn set_margin(
@@ -1629,9 +1720,11 @@ impl ClearingBook {
         Ok(proposal)
     }
 
-    /// Policy-enforcing cycle close preparation: under `PqcMode::On`, requires a
-    /// verified `PqcNettingConservationProof` bound to `(clearing_book_id, cycle_id)`
-    /// and canonical input/output commitments.
+    /// Policy-enforcing cycle close preparation: refuses any caller policy that
+    /// disagrees with the book's deployment policy, and under `PqcMode::On`
+    /// derives every input and output commitment directly from the cycle's
+    /// authenticated obligations and netted settlement legs (+ netted offset
+    /// when gross obligations exceed net legs).
     pub fn prepare_close_for_policy(
         &self,
         policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
@@ -1639,25 +1732,109 @@ impl ClearingBook {
         cycle_id: &Identifier,
         pqc_conservation: Option<(
             &pqc::PqcNettingConservationProof,
-            &[zkfmi_crypto::commitment::HashCommitment],
-            &[zkfmi_crypto::commitment::HashCommitment],
+            &pqc::NettingConservationOpenings,
         )>,
     ) -> Result<NettingProposal, DeCcpError> {
-        if let Some(active) = policy
-            .or(self.deployment_crypto_policy.as_ref())
-            .filter(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
+        let active_policy = self.resolve_effective_policy(policy)?;
+        let proposal = self.prepare_close_unchecked_policy(cycle_id)?;
+        if let Some(active) =
+            active_policy.filter(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
         {
-            let (proof, expected_inputs, expected_outputs) =
-                pqc_conservation.ok_or(DeCcpError::InvalidCollateral)?;
+            let (proof, openings) = pqc_conservation.ok_or(DeCcpError::InvalidCollateral)?;
+            let cycle = self
+                .cycles
+                .get(&id_key(cycle_id))
+                .ok_or(DeCcpError::UnknownCycle)?;
+            let mut obligations = cycle
+                .obligations
+                .iter()
+                .map(|id| {
+                    self.obligations
+                        .get(&id_key(id))
+                        .ok_or(DeCcpError::InvalidState)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            obligations.sort_by_key(|obligation| obligation.obligation_id);
+
+            let mut gross_total: u128 = 0;
+            let mut input_amounts = Vec::with_capacity(obligations.len());
+            for obligation in &obligations {
+                gross_total = gross_total
+                    .checked_add(obligation.amount)
+                    .ok_or(DeCcpError::ArithmeticOverflow)?;
+                input_amounts.push(
+                    u64::try_from(obligation.amount)
+                        .map_err(|_| DeCcpError::ArithmeticOverflow)?,
+                );
+            }
+            let mut net_total: u128 = 0;
+            let mut output_amounts = Vec::with_capacity(proposal.legs.len() + 1);
+            for leg in &proposal.legs {
+                net_total = net_total
+                    .checked_add(leg.amount)
+                    .ok_or(DeCcpError::ArithmeticOverflow)?;
+                output_amounts.push(
+                    u64::try_from(leg.amount).map_err(|_| DeCcpError::ArithmeticOverflow)?,
+                );
+            }
+            let netted_offset = gross_total
+                .checked_sub(net_total)
+                .ok_or(DeCcpError::ConservationFailure)?;
+            if netted_offset > 0 || output_amounts.is_empty() {
+                output_amounts.push(
+                    u64::try_from(netted_offset).map_err(|_| DeCcpError::ArithmeticOverflow)?,
+                );
+            }
+            if openings.input_salts.len() != input_amounts.len()
+                || openings.output_salts.len() != output_amounts.len()
+            {
+                return Err(DeCcpError::InvalidCollateral);
+            }
+            let mut expected_inputs = Vec::with_capacity(input_amounts.len());
+            for (idx, (&amount, &salt)) in input_amounts
+                .iter()
+                .zip(openings.input_salts.iter())
+                .enumerate()
+            {
+                let ctx = pqc::exposure_context(clearing_book_id, *cycle_id, idx as u32);
+                let comm = zkfmi_crypto::pqc_proof::AmountOpening::new(
+                    amount,
+                    zkfmi_crypto::commitment::HashOpening::from_secret_bytes(salt),
+                )
+                .commit(active, &ctx)
+                .map_err(|_| DeCcpError::InvalidCollateral)?;
+                expected_inputs.push(comm);
+            }
+            let mut expected_outputs = Vec::with_capacity(output_amounts.len());
+            for (idx, (&amount, &salt)) in output_amounts
+                .iter()
+                .zip(openings.output_salts.iter())
+                .enumerate()
+            {
+                let ctx = pqc::exposure_context(
+                    clearing_book_id,
+                    *cycle_id,
+                    pqc::OUTPUT_LEG_OFFSET
+                        .checked_add(idx as u32)
+                        .ok_or(DeCcpError::ArithmeticOverflow)?,
+                );
+                let comm = zkfmi_crypto::pqc_proof::AmountOpening::new(
+                    amount,
+                    zkfmi_crypto::commitment::HashOpening::from_secret_bytes(salt),
+                )
+                .commit(active, &ctx)
+                .map_err(|_| DeCcpError::InvalidCollateral)?;
+                expected_outputs.push(comm);
+            }
             proof.verify(
                 active,
                 clearing_book_id,
                 *cycle_id,
-                expected_inputs,
-                expected_outputs,
+                &expected_inputs,
+                &expected_outputs,
             )?;
         }
-        self.prepare_close_unchecked_policy(cycle_id)
+        Ok(proposal)
     }
 
     /// The legs and risk debits a cycle's obligations net to. They follow
@@ -1829,9 +2006,9 @@ impl ClearingBook {
         Ok(())
     }
 
-    /// Policy-enforcing cycle close commit: under `PqcMode::On`, verifies the
-    /// `PqcNettingConservationProof` bound to `(clearing_book_id, cycle_id)` and
-    /// canonical leg commitments before marking the cycle closed.
+    /// Policy-enforcing cycle close commit: refuses policy downgrade and under
+    /// `PqcMode::On` verifies the state-bound `PqcNettingConservationProof`
+    /// before marking the cycle closed.
     pub fn commit_close_for_policy(
         &mut self,
         policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
@@ -1840,8 +2017,7 @@ impl ClearingBook {
         approval: &QuorumApproval,
         pqc_conservation: Option<(
             &pqc::PqcNettingConservationProof,
-            &[zkfmi_crypto::commitment::HashCommitment],
-            &[zkfmi_crypto::commitment::HashCommitment],
+            &pqc::NettingConservationOpenings,
         )>,
         now: u64,
     ) -> Result<(), DeCcpError> {
