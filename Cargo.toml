@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/deccp-core"]
+members = ["crates/deccp-core", "crates/deccp-evm-settlement"]
 resolver = "2"
 
 [workspace.package]
@@ -11,11 +11,16 @@ version = "0.1.0"
 [workspace.dependencies]
 zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "a7b96a43909fdf548fa935ea8f9cbee942b1a958" }
 deccp-core = { path = "crates/deccp-core" }
+deccp-evm-settlement = { path = "crates/deccp-evm-settlement" }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core", "serde"] }
+hex = "0.4.3"
 serde = { version = "1.0.228", features = ["derive"] }
 sha2 = "0.10.9"
 thiserror = "2.0.17"
+tiny-keccak = { version = "2.0.2", features = ["keccak"] }
 serde_json = "1.0.145"
+ureq = { version = "2.12.1", default-features = false, features = ["json", "tls"] }
 
 [patch."https://github.com/zkFMI/deccp.git"]
 deccp-core = { path = "crates/deccp-core" }
+deccp-evm-settlement = { path = "crates/deccp-evm-settlement" }

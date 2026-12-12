@@ -1,0 +1,22 @@
+[package]
+name = "deccp-evm-settlement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Non-custodial, zero-TVL EVM stablecoin settlement plan builder and multi-RPC fail-closed finality verifier for DeCCP"
+
+[dependencies]
+deccp-core.workspace = true
+zkfmi-crypto.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tiny-keccak.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+k256 = { version = "0.13.4", features = ["ecdsa"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
