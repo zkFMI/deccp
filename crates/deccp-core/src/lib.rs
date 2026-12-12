@@ -20,6 +20,8 @@ use zkfmi_crypto::{
     traits::Signer as _,
 };
 
+pub mod pqc;
+
 pub type Digest32 = [u8; 32];
 pub type Identifier = [u8; 32];
 pub const ZERO: [u8; 32] = [0; 32];
@@ -862,6 +864,8 @@ pub struct ClearingSnapshot {
     pub ccp_capital_proof_digest: Digest32,
     pub ccp_capital_valid_until: u64,
     pub used_operations: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_crypto_policy: Option<zkfmi_crypto::mode::DeploymentCryptoPolicy>,
 }
 
 impl ClearingSnapshot {
@@ -899,6 +903,8 @@ pub struct ClearingBook {
     ccp_capital_proof_digest: Digest32,
     ccp_capital_valid_until: u64,
     used_operations: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment_crypto_policy: Option<zkfmi_crypto::mode::DeploymentCryptoPolicy>,
 }
 
 impl ClearingBook {
@@ -936,7 +942,31 @@ impl ClearingBook {
             ccp_capital_proof_digest: capitalization.proof_digest,
             ccp_capital_valid_until: capitalization.valid_until,
             used_operations: BTreeSet::new(),
+            deployment_crypto_policy: None,
         })
+    }
+
+    /// Bind this clearing book to a `DeploymentCryptoPolicy`. Once `PqcMode::On`
+    /// is enabled, classical-only `post_collateral` and `prepare_close` without
+    /// verified PQC proofs are refused fail-closed.
+    pub fn set_deployment_crypto_policy(
+        &mut self,
+        policy: zkfmi_crypto::mode::DeploymentCryptoPolicy,
+    ) -> Result<(), DeCcpError> {
+        policy.validate().map_err(|_| DeCcpError::InvalidState)?;
+        if let Some(existing) = &self.deployment_crypto_policy {
+            existing
+                .require_same(&policy)
+                .map_err(|_| DeCcpError::InvalidState)?;
+        }
+        self.deployment_crypto_policy = Some(policy);
+        Ok(())
+    }
+
+    pub fn deployment_crypto_policy(
+        &self,
+    ) -> Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy> {
+        self.deployment_crypto_policy.as_ref()
     }
 
     pub fn authority_set(&self) -> &AuthoritySet {
@@ -1012,6 +1042,7 @@ impl ClearingBook {
             ccp_capital_proof_digest: self.ccp_capital_proof_digest,
             ccp_capital_valid_until: self.ccp_capital_valid_until,
             used_operations: self.used_operations.clone(),
+            deployment_crypto_policy: self.deployment_crypto_policy.clone(),
         }
     }
 
@@ -1029,6 +1060,47 @@ impl ClearingBook {
             return Err(DeCcpError::InvalidAuthoritySet);
         }
         trusted.verify_archived(&snapshot.digest()?, approval)?;
+        Self::restore_authenticated(snapshot)
+    }
+
+    fn ensure_snapshot_policy(
+        snapshot: &ClearingSnapshot,
+        expected_policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+    ) -> Result<(), DeCcpError> {
+        match (expected_policy, snapshot.deployment_crypto_policy.as_ref()) {
+            (Some(exp), Some(actual)) => {
+                exp.require_same(actual)
+                    .map_err(|_| DeCcpError::InvalidState)?;
+            }
+            (Some(exp), None) if exp.mode == zkfmi_crypto::mode::PqcMode::On => {
+                return Err(DeCcpError::InvalidState);
+            }
+            (None, Some(actual)) if actual.mode == zkfmi_crypto::mode::PqcMode::On => {
+                return Err(DeCcpError::InvalidState);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Policy-enforcing snapshot restore: refuses snapshots whose `deployment_crypto_policy`
+    /// disagrees with `expected_policy` (preventing policy downgrade via old snapshot replay).
+    pub fn restore_for_policy(
+        trusted: &AuthoritySet,
+        snapshot: ClearingSnapshot,
+        approval: &QuorumApproval,
+        expected_policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+    ) -> Result<Self, DeCcpError> {
+        Self::ensure_snapshot_policy(&snapshot, expected_policy)?;
+        Self::restore(trusted, snapshot, approval)
+    }
+
+    /// Policy-enforcing authenticated snapshot restore for consensus-committed hosts.
+    pub fn restore_authenticated_for_policy(
+        snapshot: ClearingSnapshot,
+        expected_policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+    ) -> Result<Self, DeCcpError> {
+        Self::ensure_snapshot_policy(&snapshot, expected_policy)?;
         Self::restore_authenticated(snapshot)
     }
 
@@ -1057,7 +1129,11 @@ impl ClearingBook {
             ccp_capital_proof_digest: snapshot.ccp_capital_proof_digest,
             ccp_capital_valid_until: snapshot.ccp_capital_valid_until,
             used_operations: snapshot.used_operations,
+            deployment_crypto_policy: snapshot.deployment_crypto_policy,
         };
+        if let Some(policy) = &book.deployment_crypto_policy {
+            policy.validate().map_err(|_| DeCcpError::InvalidState)?;
+        }
         book.validate()?;
         Ok(book)
     }
@@ -1308,6 +1384,22 @@ impl ClearingBook {
         defmi: &P,
         now: u64,
     ) -> Result<(), DeCcpError> {
+        if self
+            .deployment_crypto_policy
+            .as_ref()
+            .is_some_and(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
+        {
+            return Err(DeCcpError::InvalidCollateral);
+        }
+        self.post_collateral_unchecked_policy(lot, defmi, now)
+    }
+
+    fn post_collateral_unchecked_policy<P: DeFmiPort>(
+        &mut self,
+        lot: CollateralLot,
+        defmi: &P,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
         lot.validate()?;
         self.active_participant(&lot.owner_id, now)?;
         defmi
@@ -1335,6 +1427,30 @@ impl ClearingBook {
         let operation = lot.operation_id;
         self.collateral.insert(id_key(&lot.lot_id), lot);
         self.consume_operation(&operation)
+    }
+
+    /// Policy-enforcing collateral posting entrypoint: under `PqcMode::On`,
+    /// requires a verified `PqcCollateralCoverageProof` bound to this book,
+    /// member, and collateral lot before admitting the lot.
+    pub fn post_collateral_for_policy<P: DeFmiPort>(
+        &mut self,
+        policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+        lot: CollateralLot,
+        defmi: &P,
+        pqc_coverage: Option<(&pqc::PqcCollateralCoverageProof, &pqc::CollateralCoverageBinding)>,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        if let Some(active) = policy
+            .or(self.deployment_crypto_policy.as_ref())
+            .filter(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
+        {
+            let (proof, binding) = pqc_coverage.ok_or(DeCcpError::InvalidCollateral)?;
+            if binding.member_id != lot.owner_id || binding.collateral_lot_id != lot.lot_id {
+                return Err(DeCcpError::InvalidCollateral);
+            }
+            proof.verify(active, binding)?;
+        }
+        self.post_collateral_unchecked_policy(lot, defmi, now)
     }
 
     pub fn set_margin(
@@ -1475,6 +1591,20 @@ impl ClearingBook {
     }
 
     pub fn prepare_close(&self, cycle_id: &Identifier) -> Result<NettingProposal, DeCcpError> {
+        if self
+            .deployment_crypto_policy
+            .as_ref()
+            .is_some_and(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
+        {
+            return Err(DeCcpError::InvalidCollateral);
+        }
+        self.prepare_close_unchecked_policy(cycle_id)
+    }
+
+    fn prepare_close_unchecked_policy(
+        &self,
+        cycle_id: &Identifier,
+    ) -> Result<NettingProposal, DeCcpError> {
         let cycle = self
             .cycles
             .get(&id_key(cycle_id))
@@ -1497,6 +1627,37 @@ impl ClearingBook {
             }
         }
         Ok(proposal)
+    }
+
+    /// Policy-enforcing cycle close preparation: under `PqcMode::On`, requires a
+    /// verified `PqcNettingConservationProof` bound to `(clearing_book_id, cycle_id)`
+    /// and canonical input/output commitments.
+    pub fn prepare_close_for_policy(
+        &self,
+        policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+        clearing_book_id: Identifier,
+        cycle_id: &Identifier,
+        pqc_conservation: Option<(
+            &pqc::PqcNettingConservationProof,
+            &[zkfmi_crypto::commitment::HashCommitment],
+            &[zkfmi_crypto::commitment::HashCommitment],
+        )>,
+    ) -> Result<NettingProposal, DeCcpError> {
+        if let Some(active) = policy
+            .or(self.deployment_crypto_policy.as_ref())
+            .filter(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
+        {
+            let (proof, expected_inputs, expected_outputs) =
+                pqc_conservation.ok_or(DeCcpError::InvalidCollateral)?;
+            proof.verify(
+                active,
+                clearing_book_id,
+                *cycle_id,
+                expected_inputs,
+                expected_outputs,
+            )?;
+        }
+        self.prepare_close_unchecked_policy(cycle_id)
     }
 
     /// The legs and risk debits a cycle's obligations net to. They follow
@@ -1657,6 +1818,42 @@ impl ClearingBook {
         self.authorities
             .verify(&proposal.proposal_digest, approval, now)?;
         if self.prepare_close(&proposal.cycle_id)? != proposal {
+            return Err(DeCcpError::InvalidNettingProposal);
+        }
+        let cycle = self
+            .cycles
+            .get_mut(&id_key(&proposal.cycle_id))
+            .ok_or(DeCcpError::UnknownCycle)?;
+        cycle.status = CycleStatus::Closed;
+        cycle.closed_proposal = Some(proposal);
+        Ok(())
+    }
+
+    /// Policy-enforcing cycle close commit: under `PqcMode::On`, verifies the
+    /// `PqcNettingConservationProof` bound to `(clearing_book_id, cycle_id)` and
+    /// canonical leg commitments before marking the cycle closed.
+    pub fn commit_close_for_policy(
+        &mut self,
+        policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+        clearing_book_id: Identifier,
+        proposal: NettingProposal,
+        approval: &QuorumApproval,
+        pqc_conservation: Option<(
+            &pqc::PqcNettingConservationProof,
+            &[zkfmi_crypto::commitment::HashCommitment],
+            &[zkfmi_crypto::commitment::HashCommitment],
+        )>,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        self.authorities
+            .verify(&proposal.proposal_digest, approval, now)?;
+        if self.prepare_close_for_policy(
+            policy,
+            clearing_book_id,
+            &proposal.cycle_id,
+            pqc_conservation,
+        )? != proposal
+        {
             return Err(DeCcpError::InvalidNettingProposal);
         }
         let cycle = self
