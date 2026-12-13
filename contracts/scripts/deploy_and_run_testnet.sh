@@ -117,7 +117,7 @@ echo "[3/6] Computing DeCCP PQC Netting Plan + EIP-3009 calldata (0.80 gross -> 
   EVM_TESTNET_CAROL_ADDR="$CAROL_ADDR" \
   EVM_TESTNET_PLAN_FILE="$PLAN_OUT" \
   cargo "${CARGO_TOOLCHAIN:-+1.97.1}" test --release -p deccp-evm-settlement \
-    --test evm_settlement live_public_testnet_eip3009_e2e -- --ignored --nocapture
+    --test live_evm_e2e live_public_testnet_eip3009_e2e -- --ignored --nocapture
 )
 
 CALLDATA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["calldata"])' "$PLAN_OUT")"
@@ -152,7 +152,7 @@ echo "[6/6] Running multi-RPC EvmFinalityVerifier + ClearingBook::record_cycle_s
   EVM_TESTNET_TX_HASH="$TX_HASH" \
   EVM_TESTNET_PLAN_FILE="$PLAN_OUT" \
   cargo "${CARGO_TOOLCHAIN:-+1.97.1}" test --release -p deccp-evm-settlement \
-    --test evm_settlement live_public_testnet_eip3009_e2e -- --ignored --nocapture
+    --test live_evm_e2e live_public_testnet_eip3009_e2e -- --ignored --nocapture
 )
 
 ROUTER_BAL="$(cast_cmd call "$TOKEN_ADDR" "balanceOf(address)(uint256)" "$ROUTER_ADDR" --rpc-url "$RPC_URL" | awk '{print $1}')"
