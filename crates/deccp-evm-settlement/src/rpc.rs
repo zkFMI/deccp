@@ -1,9 +1,5 @@
-//! Real Ethereum JSON-RPC 2.0 client and M-of-N multi-RPC quorum verifier.
-//!
-//! No single RPC provider is trusted in production: [`MultiRpcQuorumClient`]
-//! queries N independent RPC endpoints and accepts a chain ID, finalized block,
-//! or transaction receipt only when at least `quorum_threshold` endpoints agree
-//! byte-for-byte on the canonical result.
+//! Real Ethereum JSON-RPC 2.0 client (reusing pooled HTTP connections) and
+//! concurrent M-of-N multi-RPC quorum verifier with redacted error diagnostics.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -37,6 +33,20 @@ pub struct EvmBlockHeader {
     pub timestamp: u64,
 }
 
+/// Redacted operational diagnostic summary when an M-of-N RPC quorum fails.
+/// Never contains endpoint URLs, headers, or API credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RpcQuorumReport {
+    pub method: String,
+    pub threshold: usize,
+    pub total_endpoints: usize,
+    pub transport_errors: usize,
+    pub decode_errors: usize,
+    pub rpc_errors: usize,
+    pub distinct_answers: usize,
+    pub max_agreement: usize,
+}
+
 /// Abstract read-only EVM JSON-RPC endpoint (DIP boundary).
 pub trait EvmRpcEndpoint: Send + Sync {
     fn endpoint_name(&self) -> &str;
@@ -49,44 +59,52 @@ pub trait EvmRpcEndpoint: Send + Sync {
     ) -> Result<Option<EvmTxReceipt>, EvmSettlementError>;
 }
 
-/// Real HTTP/HTTPS Ethereum JSON-RPC 2.0 client backed by `ureq`.
-#[derive(Clone, Debug)]
+/// Real HTTP/HTTPS Ethereum JSON-RPC 2.0 client reusing a single `ureq::Agent`.
+#[derive(Clone)]
 pub struct HttpJsonRpcClient {
     url: String,
-    timeout: Duration,
+    agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for HttpJsonRpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpJsonRpcClient")
+            .field("url", &"<redacted>")
+            .finish()
+    }
 }
 
 impl HttpJsonRpcClient {
     pub fn new(url: impl Into<String>) -> Result<Self, EvmSettlementError> {
+        Self::with_timeout(url, Duration::from_secs(15))
+    }
+
+    pub fn with_timeout(
+        url: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, EvmSettlementError> {
         let url = url.into();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(EvmSettlementError::InvalidRpcConfig);
         }
-        Ok(Self {
-            url,
-            timeout: Duration::from_secs(15),
-        })
-    }
-
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Public raw JSON-RPC call helper (used by both read queries and real tx submission).
-    pub fn call(&self, method: &str, params: Value) -> Result<Value, EvmSettlementError> {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(self.timeout)
-            .timeout_read(self.timeout)
-            .timeout_write(self.timeout)
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
             .build();
+        Ok(Self { url, agent })
+    }
+
+    /// Public raw JSON-RPC call helper reusing the pooled `ureq::Agent`.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, EvmSettlementError> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params,
         });
-        let resp = agent
+        let resp = self
+            .agent
             .post(&self.url)
             .set("Content-Type", "application/json")
             .send_json(body)
@@ -139,8 +157,8 @@ impl EvmRpcEndpoint for HttpJsonRpcClient {
     }
 }
 
-/// M-of-N RPC quorum wrapper: fails closed if fewer than `threshold` endpoints
-/// return an identical canonical value.
+/// Concurrent M-of-N RPC quorum wrapper: queries all endpoints in parallel and
+/// accepts a value only when at least `threshold` endpoints agree byte-for-byte.
 pub struct MultiRpcQuorumClient {
     endpoints: Vec<Box<dyn EvmRpcEndpoint>>,
     threshold: usize,
@@ -168,41 +186,89 @@ impl MultiRpcQuorumClient {
         Self::new(endpoints, threshold)
     }
 
-    fn consensus<T, F>(&self, query: F) -> Result<T, EvmSettlementError>
+    fn consensus<T, F>(&self, method: &str, query: F) -> Result<T, EvmSettlementError>
     where
-        T: Ord + Clone,
-        F: Fn(&dyn EvmRpcEndpoint) -> Result<T, EvmSettlementError>,
+        T: Ord + Clone + Send,
+        F: Fn(&dyn EvmRpcEndpoint) -> Result<T, EvmSettlementError> + Sync,
     {
+        let results: Vec<Result<T, EvmSettlementError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .endpoints
+                .iter()
+                .map(|ep| {
+                    let ep_ref = ep.as_ref();
+                    let q = &query;
+                    scope.spawn(move || q(ep_ref))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(EvmSettlementError::RpcTransport("worker panicked".into())))
+                })
+                .collect()
+        });
+
         let mut counts: BTreeMap<T, usize> = BTreeMap::new();
-        for endpoint in &self.endpoints {
-            if let Ok(value) = query(endpoint.as_ref()) {
-                let count = counts.entry(value.clone()).or_insert(0);
-                *count += 1;
-                if *count >= self.threshold {
-                    return Ok(value);
+        let mut transport_errors = 0usize;
+        let mut decode_errors = 0usize;
+        let mut rpc_errors = 0usize;
+
+        for outcome in results {
+            match outcome {
+                Ok(value) => {
+                    *counts.entry(value).or_insert(0) += 1;
                 }
+                Err(EvmSettlementError::RpcTransport(_)) => transport_errors += 1,
+                Err(EvmSettlementError::RpcDecode(_)) => decode_errors += 1,
+                Err(_) => rpc_errors += 1,
             }
         }
-        Err(EvmSettlementError::RpcQuorumNotMet)
+
+        let mut max_agreement = 0usize;
+        for (value, count) in &counts {
+            if *count > max_agreement {
+                max_agreement = *count;
+            }
+            if *count >= self.threshold {
+                return Ok(value.clone());
+            }
+        }
+
+        Err(EvmSettlementError::RpcQuorumNotMet(RpcQuorumReport {
+            method: method.into(),
+            threshold: self.threshold,
+            total_endpoints: self.endpoints.len(),
+            transport_errors,
+            decode_errors,
+            rpc_errors,
+            distinct_answers: counts.len(),
+            max_agreement,
+        }))
     }
 
     pub fn chain_id(&self) -> Result<u64, EvmSettlementError> {
-        self.consensus(|ep| ep.chain_id())
+        self.consensus("eth_chainId", |ep| ep.chain_id())
     }
 
     pub fn block_by_tag(&self, tag: &str) -> Result<EvmBlockHeader, EvmSettlementError> {
-        self.consensus(|ep| ep.block_by_tag(tag))
+        self.consensus(&format!("eth_getBlockByNumber({tag})"), |ep| {
+            ep.block_by_tag(tag)
+        })
     }
 
     pub fn block_by_number(&self, number: u64) -> Result<EvmBlockHeader, EvmSettlementError> {
-        self.consensus(|ep| ep.block_by_number(number))
+        self.consensus("eth_getBlockByNumber(num)", |ep| ep.block_by_number(number))
     }
 
     pub fn transaction_receipt(
         &self,
         tx_hash: [u8; 32],
     ) -> Result<Option<EvmTxReceipt>, EvmSettlementError> {
-        self.consensus(|ep| ep.transaction_receipt(tx_hash))
+        self.consensus("eth_getTransactionReceipt", |ep| {
+            ep.transaction_receipt(tx_hash)
+        })
     }
 }
 

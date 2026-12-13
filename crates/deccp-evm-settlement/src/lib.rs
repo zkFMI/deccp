@@ -1,15 +1,4 @@
-//! Non-custodial, zero-TVL EVM stablecoin settlement integration for DeCCP / DeFMI.
-//!
-//! Architecture:
-//! - [`StablecoinAssetSpec`] pins `(caip2_chain_id, chain_id, token_address,
-//!   router_address, decimals, mode)` and derives canonical `asset_id` and `rail_id`.
-//! - [`StablecoinSettlementPlan`] exports an unsigned, PQ-quorum-authenticated
-//!   settlement plan directly from [`deccp_core::NettingProposal`].
-//! - Each net debtor locally verifies the plan and signs only their own exact
-//!   net leg via EIP-3009 (`transferWithAuthorization`) or EIP-712 `RouterLegAuth`.
-//! - [`EvmFinalityVerifier`] independently verifies finalized EVM logs across an
-//!   M-of-N RPC quorum and implements [`deccp_core::DeFmiPort`] via
-//!   [`EvmCycleSettlementPort`].
+//! Non-custodial, balance-neutral EVM stablecoin settlement integration for DeCCP / DeFMI.
 
 pub mod abi;
 pub mod plan;
@@ -19,13 +8,19 @@ pub mod verifier;
 
 pub use abi::{
     compute_legs_hash, decode_cycle_settled_log, decode_erc20_transfer_log,
-    eip3009_transfer_digest, encode_execute_net_cycle_eip3009_calldata, router_leg_auth_digest,
-    topic_cycle_settled, topic_erc20_transfer, topic_leg_settled, DecodedCycleSettled,
-    DecodedErc20Transfer, Eip3009AuthCalldata,
+    eip3009_transfer_digest, encode_execute_net_cycle_eip3009_bytes_calldata,
+    encode_execute_net_cycle_eip3009_calldata, encode_execute_net_cycle_transfer_from_calldata,
+    router_leg_auth_digest, topic_cycle_settled, topic_erc20_transfer, topic_leg_settled,
+    DecodedCycleSettled, DecodedErc20Transfer, Eip3009AuthCalldata, Eip3009BytesAuthCalldata,
+    RouterLegSigCalldata,
 };
-pub use plan::{StablecoinNetLeg, StablecoinSettlementPlan};
+pub use plan::{
+    StablecoinCycleOutcome, StablecoinNetLeg, StablecoinSettlementPlan,
+    ZeroTransferOffsetSettlement,
+};
 pub use rpc::{
     EvmBlockHeader, EvmLog, EvmRpcEndpoint, EvmTxReceipt, HttpJsonRpcClient, MultiRpcQuorumClient,
+    RpcQuorumReport,
 };
 pub use spec::{
     EvmAddress, ParticipantSettlementEndpoint, StablecoinAssetSpec, StablecoinRailMode,
@@ -52,6 +47,8 @@ pub enum EvmSettlementError {
     AssetMismatch,
     #[error("invalid stablecoin settlement plan")]
     InvalidSettlementPlan,
+    #[error("invalid EIP-3009 open time window (requires valid_before >= valid_after + 2)")]
+    InvalidTimeWindow,
     #[error("invalid RPC endpoint or quorum configuration")]
     InvalidRpcConfig,
     #[error("RPC transport failure: {0}")]
@@ -60,8 +57,8 @@ pub enum EvmSettlementError {
     RpcDecode(String),
     #[error("RPC returned error: {0}")]
     RpcError(String),
-    #[error("multi-RPC quorum did not reach consensus")]
-    RpcQuorumNotMet,
+    #[error("multi-RPC quorum did not reach consensus: {0:?}")]
+    RpcQuorumNotMet(RpcQuorumReport),
     #[error("EVM chain ID does not match pinned asset spec")]
     ChainIdMismatch,
     #[error("EVM transaction receipt not found")]
@@ -84,7 +81,7 @@ pub enum EvmSettlementError {
     InvalidReceiptLog,
     #[error("expected CycleSettled event is missing from receipt")]
     MissingCycleSettledEvent,
-    #[error("duplicate matching CycleSettled event in receipt")]
+    #[error("duplicate or conflicting CycleSettled registration/event")]
     DuplicateCycleEvent,
     #[error("expected ERC-20 Transfer log is missing for a planned net leg")]
     MissingTokenTransfer,

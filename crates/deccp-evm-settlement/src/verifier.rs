@@ -1,10 +1,7 @@
-//! Fail-closed EVM finality verifier and [`deccp_core::DeFmiPort`] integration.
-//!
-//! Independently queries the configured M-of-N RPC quorum for chain ID, block
-//! finality, transaction receipt, `CycleSettled` event, and every underlying
-//! ERC-20 `Transfer` log before emitting a [`DefmiSettlementReceipt`].
+//! Fail-closed EVM finality verifier and [`deccp_core::DeFmiPort`] integration
+//! supporting both on-chain EVM net cycles and 0-leg complete-offset cycles.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 
 use deccp_core::{
     AuthoritySet, CcpCapitalization, CollateralLot, ConfidentialGuaranteeClaimRequest,
@@ -21,7 +18,7 @@ use crate::{
         topic_erc20_transfer,
     },
     rpc::MultiRpcQuorumClient,
-    EvmSettlementError, StablecoinRailMode, StablecoinSettlementPlan,
+    EvmSettlementError, StablecoinRailMode, StablecoinSettlementPlan, ZeroTransferOffsetSettlement,
 };
 
 const RECEIPT_DOMAIN: &[u8] = b"DEFMI:EVM-SETTLEMENT-RECEIPT:v1";
@@ -29,16 +26,12 @@ const RECEIPT_DOMAIN: &[u8] = b"DEFMI:EVM-SETTLEMENT-RECEIPT:v1";
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvmFinalityPolicy {
-    /// Minimum confirmation depth (`latest_block - tx_block >= min_confirmations`).
     pub min_confirmations: u64,
-    /// Require `tx_block <= eth_getBlockByNumber("finalized").number`.
     pub require_finalized_tag: bool,
-    /// Reject settlements older than this window relative to `now` (0 = disabled).
     pub max_receipt_age_seconds: u64,
 }
 
 impl EvmFinalityPolicy {
-    /// Production Ethereum / L2 / Avalanche policy requiring finalized block tag.
     pub const fn production_finalized(min_confirmations: u64) -> Self {
         Self {
             min_confirmations,
@@ -54,6 +47,11 @@ pub struct VerifiedEvmSettlement {
     pub chain_id: u64,
     pub block_number: u64,
     pub block_hash: [u8; 32],
+    /// Timestamp of the block that included the settlement transaction (`<= plan.expires_at`).
+    pub included_at: u64,
+    /// Block number & timestamp witnessing finality (`finalized` block if required, else `latest`).
+    pub finalized_block_number: u64,
+    pub finalized_block_timestamp: u64,
     pub tx_hash: [u8; 32],
     pub cycle_settled_log_index: u64,
     pub mode: StablecoinRailMode,
@@ -88,7 +86,7 @@ impl EvmFinalityVerifier {
 
     /// Independently verifies that `tx_hash` atomically settled `plan` on the
     /// pinned EVM chain, router, and stablecoin contract, and has reached
-    /// required finality.
+    /// required finality across the M-of-N RPC quorum.
     pub fn verify_plan_settlement(
         &self,
         authorities: &AuthoritySet,
@@ -98,22 +96,52 @@ impl EvmFinalityVerifier {
     ) -> Result<VerifiedEvmSettlement, EvmSettlementError> {
         plan.validate(authorities, now)?;
 
-        // 1. Verify pinned chain ID across RPC quorum.
-        let chain_id = self.rpc.chain_id()?;
+        // Query chain ID, tx receipt, latest block, and (if required) finalized block concurrently.
+        let (chain_id_res, receipt_res, latest_res, finalized_res) = std::thread::scope(|s| {
+            let h_chain = s.spawn(|| self.rpc.chain_id());
+            let h_rec = s.spawn(|| self.rpc.transaction_receipt(tx_hash));
+            let h_latest = s.spawn(|| self.rpc.block_by_tag("latest"));
+            let h_fin = s.spawn(|| {
+                if self.policy.require_finalized_tag {
+                    self.rpc.block_by_tag("finalized").map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+            (
+                h_chain.join().expect("chain_id thread"),
+                h_rec.join().expect("receipt thread"),
+                h_latest.join().expect("latest thread"),
+                h_fin.join().expect("finalized thread"),
+            )
+        });
+
+        let chain_id = chain_id_res?;
         if chain_id != plan.asset_spec.chain_id {
             return Err(EvmSettlementError::ChainIdMismatch);
         }
 
-        // 2. Fetch transaction receipt across RPC quorum.
-        let receipt = self
-            .rpc
-            .transaction_receipt(tx_hash)?
-            .ok_or(EvmSettlementError::TransactionNotFound)?;
+        let receipt = receipt_res?.ok_or(EvmSettlementError::TransactionNotFound)?;
         if receipt.tx_hash != tx_hash || receipt.status != 1 {
             return Err(EvmSettlementError::TransactionFailed);
         }
 
-        // 3. Verify block header integrity and finality depth/tag.
+        let latest = latest_res?;
+        if latest.number < receipt.block_number
+            || latest.number - receipt.block_number < self.policy.min_confirmations
+        {
+            return Err(EvmSettlementError::NotFinalized);
+        }
+        let finalized_witness = match finalized_res? {
+            Some(fin) => {
+                if receipt.block_number > fin.number {
+                    return Err(EvmSettlementError::NotFinalized);
+                }
+                fin
+            }
+            None => latest.clone(),
+        };
+
         let tx_block = self.rpc.block_by_number(receipt.block_number)?;
         if tx_block.hash != receipt.block_hash || tx_block.number != receipt.block_number {
             return Err(EvmSettlementError::BlockHashMismatch);
@@ -121,7 +149,7 @@ impl EvmFinalityVerifier {
         if tx_block.timestamp == 0 || tx_block.timestamp > plan.expires_at {
             return Err(EvmSettlementError::CycleExpired);
         }
-        if tx_block.timestamp > now {
+        if tx_block.timestamp > now || finalized_witness.timestamp > now {
             return Err(EvmSettlementError::TimestampInFuture);
         }
         if self.policy.max_receipt_age_seconds > 0
@@ -130,21 +158,6 @@ impl EvmFinalityVerifier {
             return Err(EvmSettlementError::ReceiptTooOld);
         }
 
-        let latest = self.rpc.block_by_tag("latest")?;
-        if latest.number < receipt.block_number
-            || latest.number - receipt.block_number < self.policy.min_confirmations
-        {
-            return Err(EvmSettlementError::NotFinalized);
-        }
-        if self.policy.require_finalized_tag {
-            let finalized = self.rpc.block_by_tag("finalized")?;
-            if receipt.block_number > finalized.number {
-                return Err(EvmSettlementError::NotFinalized);
-            }
-        }
-
-        // 4. Locate and strictly verify the single canonical CycleSettled log
-        //    emitted by the pinned zero-TVL router contract.
         let cycle_topic = topic_cycle_settled();
         let transfer_topic = topic_erc20_transfer();
         let expected_legs_hash = plan.legs_hash();
@@ -189,8 +202,6 @@ impl EvmFinalityVerifier {
         let (cycle_settled_log_index, mode) =
             matched_cycle.ok_or(EvmSettlementError::MissingCycleSettledEvent)?;
 
-        // 5. Cross-verify that the pinned stablecoin contract itself emitted
-        //    an exact ERC-20 `Transfer(payer, payee, amount)` for every planned leg.
         for leg in &plan.legs {
             let key = (leg.payer_address, leg.payee_address, leg.amount_base_units);
             let count = observed_transfers
@@ -213,11 +224,14 @@ impl EvmFinalityVerifier {
             receipt: DefmiSettlementReceipt {
                 receipt_digest,
                 context_digest: plan.proposal_digest,
-                finalized_at: tx_block.timestamp,
+                finalized_at: finalized_witness.timestamp,
             },
             chain_id,
             block_number: receipt.block_number,
             block_hash: receipt.block_hash,
+            included_at: tx_block.timestamp,
+            finalized_block_number: finalized_witness.number,
+            finalized_block_timestamp: finalized_witness.timestamp,
             tx_hash,
             cycle_settled_log_index,
             mode,
@@ -225,16 +239,27 @@ impl EvmFinalityVerifier {
     }
 }
 
-/// Bridges [`EvmFinalityVerifier`] directly into `deccp_core::DeFmiPort` for
-/// cycle settlement verification, delegating non-EVM DeFMI custody/guarantee
-/// checks to the underlying `base` port.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RegisteredCycleSettlement {
+    OnChain {
+        plan: StablecoinSettlementPlan,
+        tx_hash: [u8; 32],
+    },
+    CompleteOffset(ZeroTransferOffsetSettlement),
+}
+
+/// Bridges [`EvmFinalityVerifier`] and complete-offset (0-leg) settlements into
+/// `deccp_core::DeFmiPort`.
+///
+/// Registration API contract:
+/// - Registering an identical entry for the same `proposal_digest` is idempotent (`Ok(())`).
+/// - Registering a conflicting entry returns `Err(DuplicateCycleEvent)` and leaves
+///   existing state completely unchanged.
 pub struct EvmCycleSettlementPort<'a, B: DeFmiPort> {
     base: &'a B,
     verifier: &'a EvmFinalityVerifier,
     authorities: &'a AuthoritySet,
-    /// Indexed by `proposal_digest` -> `(plan, tx_hash)` supplied by the caller
-    /// to bind each closing cycle to its on-chain EVM settlement transaction.
-    pending_settlements: BTreeMap<Digest32, (StablecoinSettlementPlan, [u8; 32])>,
+    pending_settlements: BTreeMap<Digest32, RegisteredCycleSettlement>,
 }
 
 impl<'a, B: DeFmiPort> EvmCycleSettlementPort<'a, B> {
@@ -256,14 +281,42 @@ impl<'a, B: DeFmiPort> EvmCycleSettlementPort<'a, B> {
         plan: StablecoinSettlementPlan,
         tx_hash: [u8; 32],
     ) -> Result<(), EvmSettlementError> {
-        if self
-            .pending_settlements
-            .insert(plan.proposal_digest, (plan, tx_hash))
-            .is_some()
-        {
-            return Err(EvmSettlementError::DuplicateCycleEvent);
+        let key = plan.proposal_digest;
+        let candidate = RegisteredCycleSettlement::OnChain { plan, tx_hash };
+        self.register_entry(key, candidate)
+    }
+
+    pub fn register_complete_offset(
+        &mut self,
+        offset: ZeroTransferOffsetSettlement,
+    ) -> Result<(), EvmSettlementError> {
+        let key = offset.proposal_digest;
+        let candidate = RegisteredCycleSettlement::CompleteOffset(offset);
+        self.register_entry(key, candidate)
+    }
+
+    fn register_entry(
+        &mut self,
+        key: Digest32,
+        candidate: RegisteredCycleSettlement,
+    ) -> Result<(), EvmSettlementError> {
+        match self.pending_settlements.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(candidate);
+                Ok(())
+            }
+            Entry::Occupied(existing) => {
+                if existing.get() == &candidate {
+                    Ok(())
+                } else {
+                    Err(EvmSettlementError::DuplicateCycleEvent)
+                }
+            }
         }
-        Ok(())
+    }
+
+    pub fn registered_count(&self) -> usize {
+        self.pending_settlements.len()
     }
 }
 
@@ -361,17 +414,36 @@ impl<B: DeFmiPort> DeFmiPort for EvmCycleSettlementPort<'_, B> {
         receipt: &DefmiSettlementReceipt,
         now: u64,
     ) -> Result<(), String> {
-        let (plan, tx_hash) = self
+        let entry = self
             .pending_settlements
             .get(expected_context)
             .ok_or_else(|| "no EVM stablecoin settlement registered for proposal".to_string())?;
-        let verified = self
-            .verifier
-            .verify_plan_settlement(self.authorities, plan, *tx_hash, now)
-            .map_err(|e| e.to_string())?;
-        if verified.receipt != *receipt {
-            return Err("supplied settlement receipt differs from finalized EVM receipt".into());
+        match entry {
+            RegisteredCycleSettlement::OnChain { plan, tx_hash } => {
+                let verified = self
+                    .verifier
+                    .verify_plan_settlement(self.authorities, plan, *tx_hash, now)
+                    .map_err(|e| e.to_string())?;
+                if verified.receipt != *receipt {
+                    return Err(
+                        "supplied settlement receipt differs from finalized EVM receipt".into(),
+                    );
+                }
+                Ok(())
+            }
+            RegisteredCycleSettlement::CompleteOffset(offset) => {
+                offset
+                    .validate(self.authorities, now)
+                    .map_err(|e| e.to_string())?;
+                let expected = offset.receipt().map_err(|e| e.to_string())?;
+                if expected != *receipt {
+                    return Err(
+                        "supplied settlement receipt differs from zero-transfer offset receipt"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }

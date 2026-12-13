@@ -1,9 +1,12 @@
-//! Deterministic construction and local client verification of a
-//! [`StablecoinSettlementPlan`] from a DeCCP [`NettingProposal`].
+//! Deterministic construction and local client verification of settlement plans
+//! and complete-offset (0-leg) settlements from a DeCCP [`NettingProposal`].
 
 use std::collections::BTreeMap;
 
-use deccp_core::{AuthoritySet, Digest32, Identifier, NettingProposal, QuorumApproval, ZERO};
+use deccp_core::{
+    AuthoritySet, DefmiSettlementReceipt, Digest32, Identifier, NettingProposal, QuorumApproval,
+    ZERO,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -14,6 +17,7 @@ use crate::{
 };
 
 const PLAN_DOMAIN: &[u8] = b"DEFMI:STABLECOIN-NET-SETTLEMENT:v1";
+const ZERO_OFFSET_RECEIPT_DOMAIN: &[u8] = b"DEFMI:ZERO-TRANSFER-OFFSET-RECEIPT:v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -46,11 +50,168 @@ impl StablecoinNetLeg {
     }
 }
 
-/// Unsigned, quorum-authenticated settlement plan exported by DeCCP.
+/// Formal settlement record when multilateral netting achieves 100% offset
+/// (`proposal.legs.is_empty()`), requiring zero on-chain stablecoin transfers.
 ///
-/// DeFMI/DeCCP never signs or submits funds movement on behalf of participants:
-/// each net debtor independently verifies this plan and signs only their own
-/// exact net leg using their own custodian/MPC/hardware wallet.
+/// No synthetic EVM transaction or fake receipt is created; finality is
+/// established directly from the PQ quorum approval over the 0-leg
+/// [`NettingProposal`] and its verified PQC conservation proof digest.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ZeroTransferOffsetSettlement {
+    pub clearing_book_id: Identifier,
+    pub cycle_id: Identifier,
+    pub rail_id: Identifier,
+    pub asset_spec: StablecoinAssetSpec,
+    pub proposal_digest: Digest32,
+    pub obligation_root: Digest32,
+    pub pqc_conservation_digest: Digest32,
+    pub finalized_at: u64,
+    pub quorum_approval: QuorumApproval,
+}
+
+impl ZeroTransferOffsetSettlement {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_netting_proposal(
+        clearing_book_id: Identifier,
+        asset_spec: StablecoinAssetSpec,
+        proposal: &NettingProposal,
+        pqc_conservation_digest: Digest32,
+        authorities: &AuthoritySet,
+        quorum_approval: QuorumApproval,
+        now: u64,
+    ) -> Result<Self, EvmSettlementError> {
+        if !proposal.legs.is_empty() {
+            return Err(EvmSettlementError::InvalidSettlementPlan);
+        }
+        if [
+            clearing_book_id,
+            proposal.cycle_id,
+            proposal.proposal_digest,
+            proposal.obligation_root,
+            pqc_conservation_digest,
+        ]
+        .contains(&ZERO)
+            || now == 0
+        {
+            return Err(EvmSettlementError::InvalidSettlementPlan);
+        }
+        let rail_id = asset_spec.rail_id()?;
+        authorities
+            .verify(&proposal.proposal_digest, &quorum_approval, now)
+            .map_err(|_| EvmSettlementError::InvalidQuorumApproval)?;
+        let offset = Self {
+            clearing_book_id,
+            cycle_id: proposal.cycle_id,
+            rail_id,
+            asset_spec,
+            proposal_digest: proposal.proposal_digest,
+            obligation_root: proposal.obligation_root,
+            pqc_conservation_digest,
+            finalized_at: now,
+            quorum_approval,
+        };
+        offset.validate(authorities, now)?;
+        Ok(offset)
+    }
+
+    pub fn validate(
+        &self,
+        authorities: &AuthoritySet,
+        now: u64,
+    ) -> Result<(), EvmSettlementError> {
+        if [
+            self.clearing_book_id,
+            self.cycle_id,
+            self.rail_id,
+            self.proposal_digest,
+            self.obligation_root,
+            self.pqc_conservation_digest,
+        ]
+        .contains(&ZERO)
+            || self.finalized_at == 0
+            || self.finalized_at > now
+        {
+            return Err(EvmSettlementError::InvalidSettlementPlan);
+        }
+        if self.asset_spec.rail_id()? != self.rail_id {
+            return Err(EvmSettlementError::AssetMismatch);
+        }
+        authorities
+            .verify(&self.proposal_digest, &self.quorum_approval, now)
+            .map_err(|_| EvmSettlementError::InvalidQuorumApproval)
+    }
+
+    pub fn receipt(&self) -> Result<DefmiSettlementReceipt, EvmSettlementError> {
+        let asset_id = self.asset_spec.asset_id()?;
+        let mut h = Sha256::new();
+        h.update(ZERO_OFFSET_RECEIPT_DOMAIN);
+        h.update(self.clearing_book_id);
+        h.update(self.cycle_id);
+        h.update(asset_id);
+        h.update(self.proposal_digest);
+        h.update(self.obligation_root);
+        h.update(self.pqc_conservation_digest);
+        Ok(DefmiSettlementReceipt {
+            receipt_digest: h.finalize().into(),
+            context_digest: self.proposal_digest,
+            finalized_at: self.finalized_at,
+        })
+    }
+}
+
+/// Canonical settlement outcome for a closed DeCCP cycle.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum StablecoinCycleOutcome {
+    OnChainTransfer(StablecoinSettlementPlan),
+    CompleteOffset(ZeroTransferOffsetSettlement),
+}
+
+impl StablecoinCycleOutcome {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_netting_proposal(
+        clearing_book_id: Identifier,
+        asset_spec: StablecoinAssetSpec,
+        proposal: &NettingProposal,
+        pqc_conservation_digest: Digest32,
+        authorities: &AuthoritySet,
+        quorum_approval: QuorumApproval,
+        endpoints: &BTreeMap<Identifier, ParticipantSettlementEndpoint>,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<Self, EvmSettlementError> {
+        if proposal.legs.is_empty() {
+            Ok(Self::CompleteOffset(
+                ZeroTransferOffsetSettlement::from_netting_proposal(
+                    clearing_book_id,
+                    asset_spec,
+                    proposal,
+                    pqc_conservation_digest,
+                    authorities,
+                    quorum_approval,
+                    now,
+                )?,
+            ))
+        } else {
+            Ok(Self::OnChainTransfer(
+                StablecoinSettlementPlan::from_netting_proposal(
+                    clearing_book_id,
+                    asset_spec,
+                    proposal,
+                    pqc_conservation_digest,
+                    authorities,
+                    quorum_approval,
+                    endpoints,
+                    expires_at,
+                    now,
+                )?,
+            ))
+        }
+    }
+}
+
+/// Unsigned, quorum-authenticated on-chain settlement plan exported by DeCCP.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StablecoinSettlementPlan {
@@ -67,7 +228,6 @@ pub struct StablecoinSettlementPlan {
 }
 
 impl StablecoinSettlementPlan {
-    /// Builds a canonical plan from an authenticated DeCCP [`NettingProposal`].
     #[allow(clippy::too_many_arguments)]
     pub fn from_netting_proposal(
         clearing_book_id: Identifier,
@@ -173,12 +333,10 @@ impl StablecoinSettlementPlan {
             .map_err(|_| EvmSettlementError::InvalidQuorumApproval)
     }
 
-    /// Exact match to `StablecoinNettingRouter.sol` `keccak256(abi.encode(legs))`.
     pub fn legs_hash(&self) -> [u8; 32] {
         compute_legs_hash(&self.legs)
     }
 
-    /// Canonical domain-separated digest of this settlement plan.
     pub fn plan_digest(&self) -> Result<Digest32, EvmSettlementError> {
         let encoded =
             serde_json::to_vec(self).map_err(|_| EvmSettlementError::InvalidSettlementPlan)?;
@@ -190,6 +348,10 @@ impl StablecoinSettlementPlan {
     }
 
     /// EIP-3009 `TransferWithAuthorization` signing digest for `legs[index]`.
+    ///
+    /// Enforces Circle `EIP3009.sol`'s strict open interval `(validAfter, validBefore)`
+    /// by requiring `valid_before >= valid_after + 2` (at least one executable
+    /// integer second) and `valid_before <= self.expires_at`.
     pub fn eip3009_leg_digest(
         &self,
         leg_index: usize,
@@ -200,8 +362,11 @@ impl StablecoinSettlementPlan {
             .legs
             .get(leg_index)
             .ok_or(EvmSettlementError::InvalidSettlementPlan)?;
-        if valid_before > self.expires_at || valid_before <= valid_after {
+        if valid_before > self.expires_at {
             return Err(EvmSettlementError::CycleExpired);
+        }
+        if valid_before < valid_after.saturating_add(2) {
+            return Err(EvmSettlementError::InvalidTimeWindow);
         }
         Ok(eip3009_transfer_digest(
             &self.asset_spec.eip712_token_name,

@@ -1,5 +1,5 @@
 //! Pure-Rust Ethereum ABI encoding, Keccak-256 event topics, EIP-712 digests,
-//! and strict log decoding matching `StablecoinNettingRouter.sol`.
+//! and strict log decoding matching `StablecoinNettingRouter.sol` (Modes 1, 2, 3).
 
 use tiny_keccak::{Hasher, Keccak};
 
@@ -23,17 +23,14 @@ pub fn keccak256_concat(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// `keccak256("Transfer(address,address,uint256)")`
 pub fn topic_erc20_transfer() -> [u8; 32] {
     keccak256(b"Transfer(address,address,uint256)")
 }
 
-/// `keccak256("CycleSettled(bytes32,bytes32,bytes32,address,bytes32,uint256,uint8)")`
 pub fn topic_cycle_settled() -> [u8; 32] {
     keccak256(b"CycleSettled(bytes32,bytes32,bytes32,address,bytes32,uint256,uint8)")
 }
 
-/// `keccak256("LegSettled(bytes32,bytes32,address,address,address,uint256)")`
 pub fn topic_leg_settled() -> [u8; 32] {
     keccak256(b"LegSettled(bytes32,bytes32,address,address,address,uint256)")
 }
@@ -57,11 +54,6 @@ pub fn word_address(addr: EvmAddress) -> [u8; 32] {
 }
 
 /// Exact match to Solidity `keccak256(abi.encode(NetLeg[]))`.
-///
-/// `abi.encode` of a single dynamic array argument encodes:
-/// - word 0: offset `0x20`
-/// - word 1: `legs.len()`
-/// - for each leg (4 static words): `payer`, `payee`, `amount`, `legContextDigest`
 pub fn encode_legs_abi(legs: &[StablecoinNetLeg]) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + legs.len() * 128);
     out.extend_from_slice(&word_u64(32));
@@ -79,8 +71,6 @@ pub fn compute_legs_hash(legs: &[StablecoinNetLeg]) -> [u8; 32] {
     keccak256(&encode_legs_abi(legs))
 }
 
-/// EIP-712 domain separator:
-/// `keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, keccak256(name), keccak256(version), chainId, verifyingContract))`
 pub fn eip712_domain_separator(
     name: &str,
     version: &str,
@@ -175,7 +165,7 @@ pub fn router_leg_auth_digest(
     keccak256_concat(&[b"\x19\x01", &domain, &struct_hash])
 }
 
-/// EIP-3009 authorization tuple for calldata encoding.
+/// Mode 1 EIP-3009 `v/r/s` authorization tuple for calldata encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Eip3009AuthCalldata {
     pub valid_after: u64,
@@ -185,7 +175,55 @@ pub struct Eip3009AuthCalldata {
     pub s: [u8; 32],
 }
 
-/// Encodes calldata for `StablecoinNettingRouter.executeNetCycleEip3009(...)`.
+/// Mode 2 EIP-712 `RouterLegSignature` tuple for `executeNetCycleTransferFrom`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouterLegSigCalldata {
+    pub v: u8,
+    pub r: [u8; 32],
+    pub s: [u8; 32],
+}
+
+/// Mode 3 EIP-3009 variable-length `bytes` authorization (ERC-1271 / Safe).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Eip3009BytesAuthCalldata {
+    pub valid_after: u64,
+    pub valid_before: u64,
+    pub signature: Vec<u8>,
+}
+
+fn push_cycle_head_and_legs(
+    out: &mut Vec<u8>,
+    selector: &[u8],
+    cycle_id: [u8; 32],
+    proposal_digest: [u8; 32],
+    obligation_root: [u8; 32],
+    token_address: EvmAddress,
+    deadline: u64,
+    legs: &[StablecoinNetLeg],
+) {
+    let legs_offset = 7u64 * 32;
+    let legs_tail_size = (1 + legs.len() * 4) as u64 * 32;
+    let auths_offset = legs_offset + legs_tail_size;
+
+    out.extend_from_slice(selector);
+    out.extend_from_slice(&cycle_id);
+    out.extend_from_slice(&proposal_digest);
+    out.extend_from_slice(&obligation_root);
+    out.extend_from_slice(&word_address(token_address));
+    out.extend_from_slice(&word_u64(deadline));
+    out.extend_from_slice(&word_u64(legs_offset));
+    out.extend_from_slice(&word_u64(auths_offset));
+
+    out.extend_from_slice(&word_u64(legs.len() as u64));
+    for leg in legs {
+        out.extend_from_slice(&word_address(leg.payer_address));
+        out.extend_from_slice(&word_address(leg.payee_address));
+        out.extend_from_slice(&word_u128(leg.amount_base_units));
+        out.extend_from_slice(&leg.instruction_context_digest);
+    }
+}
+
+/// Mode 1: Encodes calldata for `StablecoinNettingRouter.executeNetCycleEip3009(...)`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_execute_net_cycle_eip3009_calldata(
     cycle_id: [u8; 32],
@@ -203,33 +241,17 @@ pub fn encode_execute_net_cycle_eip3009_calldata(
         b"executeNetCycleEip3009(bytes32,bytes32,bytes32,address,uint64,(address,address,uint256,bytes32)[],(uint256,uint256,uint8,bytes32,bytes32)[])",
     )[..4];
 
-    // Head has 7 words (224 bytes):
-    // 0: cycleId, 1: proposalDigest, 2: obligationRoot, 3: token, 4: deadline,
-    // 5: offset(legs), 6: offset(auths)
-    let legs_offset = 7u64 * 32;
-    let legs_tail_size = (1 + legs.len() * 4) as u64 * 32;
-    let auths_offset = legs_offset + legs_tail_size;
-
-    let mut out = Vec::with_capacity(4 + (auths_offset as usize) + (1 + auths.len() * 5) * 32);
-    out.extend_from_slice(selector);
-    out.extend_from_slice(&cycle_id);
-    out.extend_from_slice(&proposal_digest);
-    out.extend_from_slice(&obligation_root);
-    out.extend_from_slice(&word_address(token_address));
-    out.extend_from_slice(&word_u64(deadline));
-    out.extend_from_slice(&word_u64(legs_offset));
-    out.extend_from_slice(&word_u64(auths_offset));
-
-    // legs array
-    out.extend_from_slice(&word_u64(legs.len() as u64));
-    for leg in legs {
-        out.extend_from_slice(&word_address(leg.payer_address));
-        out.extend_from_slice(&word_address(leg.payee_address));
-        out.extend_from_slice(&word_u128(leg.amount_base_units));
-        out.extend_from_slice(&leg.instruction_context_digest);
-    }
-
-    // auths array
+    let mut out = Vec::new();
+    push_cycle_head_and_legs(
+        &mut out,
+        selector,
+        cycle_id,
+        proposal_digest,
+        obligation_root,
+        token_address,
+        deadline,
+        legs,
+    );
     out.extend_from_slice(&word_u64(auths.len() as u64));
     for auth in auths {
         out.extend_from_slice(&word_u64(auth.valid_after));
@@ -237,6 +259,102 @@ pub fn encode_execute_net_cycle_eip3009_calldata(
         out.extend_from_slice(&word_u64(u64::from(auth.v)));
         out.extend_from_slice(&auth.r);
         out.extend_from_slice(&auth.s);
+    }
+    Ok(out)
+}
+
+/// Mode 2: Encodes calldata for `StablecoinNettingRouter.executeNetCycleTransferFrom(...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_execute_net_cycle_transfer_from_calldata(
+    cycle_id: [u8; 32],
+    proposal_digest: [u8; 32],
+    obligation_root: [u8; 32],
+    token_address: EvmAddress,
+    deadline: u64,
+    legs: &[StablecoinNetLeg],
+    signatures: &[RouterLegSigCalldata],
+) -> Result<Vec<u8>, EvmSettlementError> {
+    if legs.is_empty() || legs.len() != signatures.len() {
+        return Err(EvmSettlementError::InvalidSettlementPlan);
+    }
+    let selector = &keccak256(
+        b"executeNetCycleTransferFrom(bytes32,bytes32,bytes32,address,uint64,(address,address,uint256,bytes32)[],(uint8,bytes32,bytes32)[])",
+    )[..4];
+
+    let mut out = Vec::new();
+    push_cycle_head_and_legs(
+        &mut out,
+        selector,
+        cycle_id,
+        proposal_digest,
+        obligation_root,
+        token_address,
+        deadline,
+        legs,
+    );
+    out.extend_from_slice(&word_u64(signatures.len() as u64));
+    for sig in signatures {
+        out.extend_from_slice(&word_u64(u64::from(sig.v)));
+        out.extend_from_slice(&sig.r);
+        out.extend_from_slice(&sig.s);
+    }
+    Ok(out)
+}
+
+/// Mode 3: Encodes calldata for `StablecoinNettingRouter.executeNetCycleEip3009Bytes(...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_execute_net_cycle_eip3009_bytes_calldata(
+    cycle_id: [u8; 32],
+    proposal_digest: [u8; 32],
+    obligation_root: [u8; 32],
+    token_address: EvmAddress,
+    deadline: u64,
+    legs: &[StablecoinNetLeg],
+    auths: &[Eip3009BytesAuthCalldata],
+) -> Result<Vec<u8>, EvmSettlementError> {
+    if legs.is_empty() || legs.len() != auths.len() {
+        return Err(EvmSettlementError::InvalidSettlementPlan);
+    }
+    let selector = &keccak256(
+        b"executeNetCycleEip3009Bytes(bytes32,bytes32,bytes32,address,uint64,(address,address,uint256,bytes32)[],(uint256,uint256,bytes)[])",
+    )[..4];
+
+    let mut out = Vec::new();
+    push_cycle_head_and_legs(
+        &mut out,
+        selector,
+        cycle_id,
+        proposal_digest,
+        obligation_root,
+        token_address,
+        deadline,
+        legs,
+    );
+
+    // Dynamic array of dynamic tuples: length word + N relative offsets + tuple bodies
+    out.extend_from_slice(&word_u64(auths.len() as u64));
+    let mut encoded_elems: Vec<Vec<u8>> = Vec::with_capacity(auths.len());
+    for auth in auths {
+        if auth.signature.is_empty() {
+            return Err(EvmSettlementError::InvalidSettlementPlan);
+        }
+        let mut elem = Vec::new();
+        elem.extend_from_slice(&word_u64(auth.valid_after));
+        elem.extend_from_slice(&word_u64(auth.valid_before));
+        elem.extend_from_slice(&word_u64(96)); // offset to bytes payload within tuple
+        elem.extend_from_slice(&word_u64(auth.signature.len() as u64));
+        elem.extend_from_slice(&auth.signature);
+        let pad = (32 - (auth.signature.len() % 32)) % 32;
+        elem.extend(std::iter::repeat_n(0u8, pad));
+        encoded_elems.push(elem);
+    }
+    let mut offset = (auths.len() as u64) * 32;
+    for elem in &encoded_elems {
+        out.extend_from_slice(&word_u64(offset));
+        offset += elem.len() as u64;
+    }
+    for elem in encoded_elems {
+        out.extend_from_slice(&elem);
     }
     Ok(out)
 }

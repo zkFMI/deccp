@@ -2,25 +2,24 @@
 pragma solidity ^0.8.28;
 
 /// @title StablecoinNettingRouter
-/// @notice Non-custodial, zero-TVL, immutable atomic multilateral netting router
-///         for DeCCP / DeFMI confidential net-settlement cycles.
+/// @notice Non-custodial, balance-neutral ("zero-TVL"), immutable atomic
+///         multilateral netting router for DeCCP / DeFMI settlement cycles.
 ///
 /// Architectural invariants:
-/// 1. Zero custody / zero TVL at rest: this contract has no owner, no admin,
-///    no upgrade hook, no withdrawal path, and holds zero token balances across
-///    transactions. Every transfer moves directly from payer to payee.
+/// 1. Non-custodial & balance-neutral: this contract has no owner, no admin,
+///    no upgrade hook, no withdrawal path, and never receives or holds user
+///    funds across or within transactions (`routerBalanceAfter == routerBalanceBefore`).
+///    Every transfer moves directly from payer to payee.
 /// 2. Atomic all-or-nothing execution: if any leg fails (insufficient balance,
 ///    expired authorization, invalid signature, or issuer freeze/blacklist),
 ///    the entire cycle reverts with zero partial settlement or fund lockup.
-/// 3. Cryptographic binding to DeCCP:
-///    - Mode 1 (EIP-3009, e.g. Circle USDC/EURC): calls token.transferWithAuthorization
-///      with `nonce == leg.legContextDigest` so each payer's signature authorizes
-///      only that exact net leg (payer, payee, amount, deadline, DeCCP context).
-///    - Mode 2 (EIP-712 RouterLegAuth + ERC-20 transferFrom): verifies an explicit
-///      per-leg EIP-712 signature from `leg.payer` bound to `(chainId, router,
-///      cycleId, proposalDigest, obligationRoot, token, payer, payee, amount,
-///      legContextDigest, deadline)` before invoking `transferFrom`, eliminating
-///      allowance-frontrunning or arbitrary payee redirection.
+/// 3. Cryptographic binding to DeCCP & wallet compatibility:
+///    - Mode 1 (`executeNetCycleEip3009`): EIP-3009 `v/r/s` (EOA / ECDSA MPC /
+///      ECDSA hardware wallets) on Circle USDC/EURC (`nonce == leg.legContextDigest`).
+///    - Mode 2 (`executeNetCycleTransferFrom`): EIP-712 `RouterLegAuth` `v/r/s`
+///      (EOA / ECDSA MPC) + ERC-20 `transferFrom` for non-EIP-3009 stablecoins.
+///    - Mode 3 (`executeNetCycleEip3009Bytes`): Circle `FiatTokenV2_2` EIP-3009
+///      variable-length `bytes signature` supporting ERC-1271 / Safe multisigs.
 
 interface IERC20Balance {
     function balanceOf(address account) external view returns (uint256);
@@ -38,11 +37,23 @@ interface IEip3009Token is IERC20Balance {
         bytes32 r,
         bytes32 s
     ) external;
+
+    /// @notice Circle FiatTokenV2_2 ERC-1271 compatible EIP-3009 overload.
+    function transferWithAuthorization(
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes memory signature
+    ) external;
 }
 
 contract StablecoinNettingRouter {
     uint8 public constant MODE_EIP3009 = 1;
     uint8 public constant MODE_EIP712_TRANSFER_FROM = 2;
+    uint8 public constant MODE_EIP3009_BYTES = 3;
 
     bytes32 public constant EIP712_DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
@@ -67,6 +78,12 @@ contract StablecoinNettingRouter {
         uint8 v;
         bytes32 r;
         bytes32 s;
+    }
+
+    struct Eip3009BytesAuth {
+        uint256 validAfter;
+        uint256 validBefore;
+        bytes signature;
     }
 
     struct RouterLegSignature {
@@ -101,13 +118,14 @@ contract StablecoinNettingRouter {
     error ReentrantCall();
     error InvalidCycleParams();
     error CycleExpired();
+    error InvalidTimeWindow();
     error AlreadySettled();
     error InvalidLeg();
     error AuthLengthMismatch();
     error InvalidSignature();
     error TransferFailed();
     error ExactDeliveryMismatch();
-    error NonZeroRouterBalance();
+    error RouterBalanceChanged();
 
     modifier nonReentrant() {
         if (_locked != 1) revert ReentrantCall();
@@ -153,8 +171,8 @@ contract StablecoinNettingRouter {
         return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
     }
 
-    /// @notice Execute an atomic multilateral net cycle using EIP-3009
-    ///         (Circle USDC / EURC `transferWithAuthorization`).
+    /// @notice Mode 1: Atomic multilateral net cycle using EIP-3009 `v/r/s`
+    ///         (EOA / ECDSA MPC wallets on Circle USDC / EURC).
     function executeNetCycleEip3009(
         bytes32 cycleId,
         bytes32 proposalDigest,
@@ -173,7 +191,7 @@ contract StablecoinNettingRouter {
             NetLeg calldata leg = legs[i];
             Eip3009Auth calldata auth = auths[i];
             _validateLeg(leg);
-            if (auth.validBefore > deadline) revert CycleExpired();
+            _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
 
             uint256 payeeBefore = IERC20Balance(token).balanceOf(leg.payee);
             IEip3009Token(token).transferWithAuthorization(
@@ -187,18 +205,12 @@ contract StablecoinNettingRouter {
                 auth.r,
                 auth.s
             );
-            uint256 payeeAfter = IERC20Balance(token).balanceOf(leg.payee);
-            if (payeeAfter < payeeBefore || payeeAfter - payeeBefore != leg.amount) {
-                revert ExactDeliveryMismatch();
-            }
+            _verifyExactDelivery(token, leg.payee, payeeBefore, leg.amount);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, token, leg.payer, leg.payee, leg.amount);
         }
 
-        if (IERC20Balance(token).balanceOf(address(this)) != routerBalanceBefore) {
-            revert NonZeroRouterBalance();
-        }
-
+        _verifyRouterBalanceNeutral(token, routerBalanceBefore);
         emit CycleSettled(
             cycleId,
             proposalDigest,
@@ -210,9 +222,59 @@ contract StablecoinNettingRouter {
         );
     }
 
-    /// @notice Execute an atomic multilateral net cycle for standard ERC-20
+    /// @notice Mode 3: Atomic multilateral net cycle using Circle FiatTokenV2_2
+    ///         EIP-3009 variable-length `bytes signature` (supports ERC-1271 / Safe).
+    function executeNetCycleEip3009Bytes(
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        address token,
+        uint64 deadline,
+        NetLeg[] calldata legs,
+        Eip3009BytesAuth[] calldata auths
+    ) external nonReentrant {
+        if (legs.length != auths.length) revert AuthLengthMismatch();
+        bytes32 legsHash = _beginCycle(cycleId, proposalDigest, obligationRoot, token, deadline, legs);
+
+        uint256 routerBalanceBefore = IERC20Balance(token).balanceOf(address(this));
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            NetLeg calldata leg = legs[i];
+            Eip3009BytesAuth calldata auth = auths[i];
+            _validateLeg(leg);
+            _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
+            if (auth.signature.length == 0) revert InvalidSignature();
+
+            uint256 payeeBefore = IERC20Balance(token).balanceOf(leg.payee);
+            IEip3009Token(token).transferWithAuthorization(
+                leg.payer,
+                leg.payee,
+                leg.amount,
+                auth.validAfter,
+                auth.validBefore,
+                leg.legContextDigest,
+                auth.signature
+            );
+            _verifyExactDelivery(token, leg.payee, payeeBefore, leg.amount);
+
+            emit LegSettled(proposalDigest, leg.legContextDigest, token, leg.payer, leg.payee, leg.amount);
+        }
+
+        _verifyRouterBalanceNeutral(token, routerBalanceBefore);
+        emit CycleSettled(
+            cycleId,
+            proposalDigest,
+            obligationRoot,
+            token,
+            legsHash,
+            legs.length,
+            MODE_EIP3009_BYTES
+        );
+    }
+
+    /// @notice Mode 2: Atomic multilateral net cycle for standard ERC-20
     ///         stablecoins using explicit per-leg EIP-712 payer authorizations
-    ///         plus ERC-20 `transferFrom`.
+    ///         (EOA / ECDSA MPC) plus ERC-20 `transferFrom`.
     function executeNetCycleTransferFrom(
         bytes32 cycleId,
         bytes32 proposalDigest,
@@ -246,18 +308,12 @@ contract StablecoinNettingRouter {
 
             uint256 payeeBefore = IERC20Balance(token).balanceOf(leg.payee);
             _safeTransferFrom(token, leg.payer, leg.payee, leg.amount);
-            uint256 payeeAfter = IERC20Balance(token).balanceOf(leg.payee);
-            if (payeeAfter < payeeBefore || payeeAfter - payeeBefore != leg.amount) {
-                revert ExactDeliveryMismatch();
-            }
+            _verifyExactDelivery(token, leg.payee, payeeBefore, leg.amount);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, token, leg.payer, leg.payee, leg.amount);
         }
 
-        if (IERC20Balance(token).balanceOf(address(this)) != routerBalanceBefore) {
-            revert NonZeroRouterBalance();
-        }
-
+        _verifyRouterBalanceNeutral(token, routerBalanceBefore);
         emit CycleSettled(
             cycleId,
             proposalDigest,
@@ -306,6 +362,35 @@ contract StablecoinNettingRouter {
         }
     }
 
+    /// @dev Circle EIP-3009 enforces strict open interval `(validAfter, validBefore)`,
+    ///      so at least one executable integer second requires `validBefore >= validAfter + 2`.
+    function _validateEip3009Window(
+        uint256 validAfter,
+        uint256 validBefore,
+        uint64 deadline
+    ) internal pure {
+        if (validBefore > deadline) revert CycleExpired();
+        if (validBefore < validAfter + 2) revert InvalidTimeWindow();
+    }
+
+    function _verifyExactDelivery(
+        address token,
+        address payee,
+        uint256 payeeBefore,
+        uint256 expectedAmount
+    ) internal view {
+        uint256 payeeAfter = IERC20Balance(token).balanceOf(payee);
+        if (payeeAfter < payeeBefore || payeeAfter - payeeBefore != expectedAmount) {
+            revert ExactDeliveryMismatch();
+        }
+    }
+
+    function _verifyRouterBalanceNeutral(address token, uint256 routerBalanceBefore) internal view {
+        if (IERC20Balance(token).balanceOf(address(this)) != routerBalanceBefore) {
+            revert RouterBalanceChanged();
+        }
+    }
+
     function _verifyEcdsa(
         bytes32 digest,
         address expectedSigner,
@@ -314,7 +399,6 @@ contract StablecoinNettingRouter {
         bytes32 s
     ) internal pure returns (bool) {
         if (v != 27 && v != 28) return false;
-        // Enforce low-S canonical ECDSA signatures (secp256k1n / 2).
         if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) {
             return false;
         }
@@ -324,7 +408,7 @@ contract StablecoinNettingRouter {
 
     function _safeTransferFrom(address token, address from, address to, uint256 amount) internal {
         (bool ok, bytes memory data) = token.call(
-            abi.encodeWithSelector(0x23b872dd, from, to, amount) // transferFrom(address,address,uint256)
+            abi.encodeWithSelector(0x23b872dd, from, to, amount)
         );
         if (!ok || (data.length != 0 && !abi.decode(data, (bool)))) {
             revert TransferFailed();

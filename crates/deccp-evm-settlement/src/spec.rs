@@ -1,10 +1,8 @@
 //! Canonical EVM stablecoin asset and participant settlement endpoint records.
 //!
-//! Asset identities are derived deterministically from `(caip2_chain_id,
-//! chain_id, token_address, router_address, decimals, mode)` rather than
-//! ambiguous ticker strings. Participant EVM addresses are authenticated by the
-//! participant's hybrid PQ (`Ed25519+ML-DSA-65`) signature so an operator
-//! cannot substitute a creditor destination.
+//! Both `asset_id()` and `rail_id()` use explicit, versioned, fixed-order binary
+//! hashing (never raw JSON serialization) so future non-identifying struct
+//! evolution never alters established asset or rail identities.
 
 use deccp_core::{Digest32, Identifier, ZERO};
 use serde::{Deserialize, Serialize};
@@ -18,22 +16,26 @@ use zkfmi_crypto::{
 
 use crate::EvmSettlementError;
 
-const ASSET_DOMAIN: &[u8] = b"DEFMI:ASSET:STABLECOIN-EVM:v1";
-const RAIL_DOMAIN: &[u8] = b"AETHEL:RAIL:STABLECOIN-EVM:v1";
+const ASSET_DOMAIN_V2: &[u8] = b"DEFMI:ASSET:STABLECOIN-EVM:v2";
+const RAIL_DOMAIN_V1: &[u8] = b"AETHEL:RAIL:STABLECOIN-EVM:v1";
 const ENDPOINT_DOMAIN: &[u8] = b"DEFMI:STABLECOIN-ENDPOINT:v1";
 
 pub type EvmAddress = [u8; 20];
 pub const ZERO_ADDRESS: EvmAddress = [0u8; 20];
 
-/// Execution mode on the zero-TVL `StablecoinNettingRouter`.
+/// Execution mode on the balance-neutral (`StablecoinNettingRouter`) contract.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StablecoinRailMode {
-    /// Mode 1: EIP-3009 `transferWithAuthorization` (Circle USDC / EURC).
-    /// Zero prior ERC-20 allowance; `nonce == ClearingLeg.instruction_context_digest`.
+    /// Mode 1: EIP-3009 `v/r/s` (`transferWithAuthorization`) for EOA / ECDSA MPC
+    /// / hardware wallets on Circle USDC / EURC.
     AtomicEip3009,
-    /// Mode 2: Per-leg EIP-712 `RouterLegAuth` signature + ERC-20 `transferFrom`.
+    /// Mode 2: Per-leg EIP-712 `RouterLegAuth` (`v/r/s`, EOA / ECDSA MPC) +
+    /// ERC-20 `transferFrom` for non-EIP-3009 stablecoins.
     AtomicEip712TransferFrom,
+    /// Mode 3: Circle FiatTokenV2_2 EIP-3009 variable-length `bytes signature`
+    /// supporting ERC-1271 / Safe multisig smart contract wallets.
+    AtomicEip3009Bytes,
 }
 
 impl StablecoinRailMode {
@@ -41,6 +43,7 @@ impl StablecoinRailMode {
         match self {
             Self::AtomicEip3009 => 1,
             Self::AtomicEip712TransferFrom => 2,
+            Self::AtomicEip3009Bytes => 3,
         }
     }
 
@@ -48,8 +51,13 @@ impl StablecoinRailMode {
         match code {
             1 => Some(Self::AtomicEip3009),
             2 => Some(Self::AtomicEip712TransferFrom),
+            3 => Some(Self::AtomicEip3009Bytes),
             _ => None,
         }
+    }
+
+    pub const fn is_eip3009(self) -> bool {
+        matches!(self, Self::AtomicEip3009 | Self::AtomicEip3009Bytes)
     }
 }
 
@@ -167,7 +175,7 @@ impl StablecoinAssetSpec {
         {
             return Err(EvmSettlementError::InvalidAssetSpec);
         }
-        if self.mode == StablecoinRailMode::AtomicEip3009
+        if self.mode.is_eip3009()
             && (self.eip712_token_name.is_empty() || self.eip712_token_version.is_empty())
         {
             return Err(EvmSettlementError::InvalidAssetSpec);
@@ -175,23 +183,29 @@ impl StablecoinAssetSpec {
         Ok(())
     }
 
-    /// Deterministic DeCCP/DeFMI 32-byte `asset_id`.
+    /// Deterministic versioned binary DeCCP/DeFMI 32-byte `asset_id`.
+    ///
+    /// Binds `(chain_id, token_address, decimals)` — the intrinsic on-chain
+    /// stablecoin asset identity, independent of which router deployment or
+    /// execution mode settles it.
     pub fn asset_id(&self) -> Result<Identifier, EvmSettlementError> {
         self.validate()?;
-        let encoded =
-            serde_json::to_vec(self).map_err(|_| EvmSettlementError::InvalidAssetSpec)?;
         let mut h = Sha256::new();
-        h.update(ASSET_DOMAIN);
-        h.update((encoded.len() as u64).to_be_bytes());
-        h.update(encoded);
+        h.update(ASSET_DOMAIN_V2);
+        h.update(self.chain_id.to_be_bytes());
+        h.update(self.token_address);
+        h.update([self.decimals]);
         Ok(h.finalize().into())
     }
 
-    /// Deterministic Aethel/DeFMI 32-byte `rail_id`.
+    /// Deterministic versioned binary Aethel/DeFMI 32-byte `rail_id`.
+    ///
+    /// Binds the specific settlement rail deployment: `(chain_id, router_address,
+    /// token_address, mode_code)`.
     pub fn rail_id(&self) -> Result<Identifier, EvmSettlementError> {
         self.validate()?;
         let mut h = Sha256::new();
-        h.update(RAIL_DOMAIN);
+        h.update(RAIL_DOMAIN_V1);
         h.update(self.chain_id.to_be_bytes());
         h.update(self.router_address);
         h.update(self.token_address);
@@ -238,6 +252,7 @@ impl ParticipantSettlementEndpoint {
         Ok(h.finalize().into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_new(
         participant_id: Identifier,
         rail_id: Identifier,
