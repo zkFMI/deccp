@@ -163,6 +163,41 @@ impl StablecoinAssetSpec {
         }
     }
 
+    /// Circle official testnet USDC on Avalanche Fuji (`eip155:43113`).
+    pub fn avalanche_fuji_usdc(router_address: EvmAddress) -> Self {
+        Self {
+            caip2_chain_id: "eip155:43113".into(),
+            chain_id: 43_113,
+            token_address: [
+                0x54, 0x25, 0x89, 0x02, 0x98, 0xae, 0xd6, 0x01, 0x59, 0x5a, 0x70, 0xAB, 0x81,
+                0x5c, 0x96, 0x71, 0x1a, 0x31, 0xBc, 0x65,
+            ],
+            router_address,
+            decimals: 6,
+            mode: StablecoinRailMode::AtomicEip3009,
+            eip712_token_name: "USD Coin".into(),
+            eip712_token_version: "2".into(),
+        }
+    }
+
+    /// Circle official testnet USDC on Ethereum Sepolia (`eip155:11155111`).
+    /// Note: Circle's live Sepolia USDC contract uses EIP-712 `name() == "USDC"`.
+    pub fn ethereum_sepolia_usdc(router_address: EvmAddress) -> Self {
+        Self {
+            caip2_chain_id: "eip155:11155111".into(),
+            chain_id: 11_155_111,
+            token_address: [
+                0x1c, 0x7D, 0x4B, 0x19, 0x6C, 0xb0, 0xC7, 0xB0, 0x1d, 0x74, 0x3F, 0xbc, 0x61,
+                0x16, 0xa9, 0x02, 0x37, 0x9C, 0x72, 0x38,
+            ],
+            router_address,
+            decimals: 6,
+            mode: StablecoinRailMode::AtomicEip3009,
+            eip712_token_name: "USDC".into(),
+            eip712_token_version: "2".into(),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), EvmSettlementError> {
         let expected_caip2 = format!("eip155:{}", self.chain_id);
         if self.chain_id == 0
