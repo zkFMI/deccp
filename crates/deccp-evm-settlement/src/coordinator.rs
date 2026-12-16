@@ -18,12 +18,21 @@ use thiserror::Error;
 use crate::{
     abi::{
         encode_execute_net_cycle_eip3009_bytes_calldata, encode_execute_net_cycle_eip3009_calldata,
-        encode_execute_net_cycle_transfer_from_calldata, keccak256_concat, Eip3009AuthCalldata,
-        Eip3009BytesAuthCalldata, RouterLegSigCalldata,
+        encode_execute_net_cycle_transfer_from_calldata, keccak256_concat, valid_eip3009_window,
+        Eip3009AuthCalldata, Eip3009BytesAuthCalldata, RouterLegSigCalldata,
     },
     rpc::EvmRpcEndpoint,
     EvmAddress, EvmSettlementError, StablecoinNetLeg, StablecoinRailMode, StablecoinSettlementPlan,
 };
+
+const SECP256K1_HALF_N: [u8; 32] = [
+    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x5D, 0x57, 0x6E, 0x73, 0x57, 0xA4, 0x50, 0x1D, 0xDF, 0xE9, 0x2F, 0x46, 0x68, 0x1B, 0x20, 0xA0,
+];
+
+fn valid_ecdsa_shape(v: u8, r: &[u8; 32], s: &[u8; 32]) -> bool {
+    (v == 27 || v == 28) && *r != [0u8; 32] && *s != [0u8; 32] && *s <= SECP256K1_HALF_N
+}
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum CoordinatorError {
@@ -94,9 +103,14 @@ pub fn compute_multilateral_net_legs(
     excluded: &BTreeSet<Identifier>,
     endpoints: &BTreeMap<Identifier, EvmAddress>,
 ) -> Result<Vec<StablecoinNetLeg>, CoordinatorError> {
+    let mut seen_ids = BTreeSet::new();
     let mut net_balance: BTreeMap<Identifier, i128> = BTreeMap::new();
     for ob in obligations {
-        if ob.payer_id == ob.payee_id || ob.amount_base_units == 0 {
+        if ob.obligation_id.trim().is_empty()
+            || !seen_ids.insert(ob.obligation_id.as_str())
+            || ob.payer_id == ob.payee_id
+            || ob.amount_base_units == 0
+        {
             return Err(CoordinatorError::InvalidObligation(
                 ob.obligation_id.clone(),
             ));
@@ -215,9 +229,37 @@ impl SettlementCoordinator {
     }
 
     /// Registers one participant's authorization for `leg_index`, verifying
-    /// exact binding to `expected_context` and `expected_payer` plus EIP-3009
-    /// open-interval window rules.
+    /// exact binding to `expected_context` and `expected_payer`, ECDSA shape
+    /// (`v ∈ {27,28}`, non-zero `r`/`s`, low-`s`), and EIP-3009 open-interval
+    /// window rules.
     pub fn submit_leg_authorization(
+        &mut self,
+        leg_index: usize,
+        expected_payer: EvmAddress,
+        expected_context: [u8; 32],
+        submission: LegAuthorizationSubmission,
+        now: u64,
+    ) -> Result<(), CoordinatorError> {
+        if self.submissions.contains_key(&leg_index) {
+            return Err(CoordinatorError::DuplicateSignature(leg_index));
+        }
+        self.store_leg_authorization(leg_index, expected_payer, expected_context, submission, now)
+    }
+
+    /// Replaces a previously submitted authorization (e.g. after preflight
+    /// detects an invalid or expired signature) and resets preflight status.
+    pub fn replace_leg_authorization(
+        &mut self,
+        leg_index: usize,
+        expected_payer: EvmAddress,
+        expected_context: [u8; 32],
+        submission: LegAuthorizationSubmission,
+        now: u64,
+    ) -> Result<(), CoordinatorError> {
+        self.store_leg_authorization(leg_index, expected_payer, expected_context, submission, now)
+    }
+
+    fn store_leg_authorization(
         &mut self,
         leg_index: usize,
         expected_payer: EvmAddress,
@@ -233,19 +275,18 @@ impl SettlementCoordinator {
             .legs
             .get(leg_index)
             .ok_or(CoordinatorError::InvalidLegIndex(leg_index))?;
-        if self.submissions.contains_key(&leg_index) {
-            return Err(CoordinatorError::DuplicateSignature(leg_index));
-        }
         if leg.payer_address != expected_payer || leg.instruction_context_digest != expected_context
         {
             return Err(CoordinatorError::LegBindingMismatch);
         }
         match (self.plan.asset_spec.mode, &submission) {
             (StablecoinRailMode::AtomicEip3009, LegAuthorizationSubmission::Eip3009(auth)) => {
-                if auth.valid_before > self.plan.expires_at
-                    || auth.valid_before < auth.valid_after.saturating_add(2)
+                if !valid_eip3009_window(auth.valid_after, auth.valid_before, self.plan.expires_at)
                 {
                     return Err(CoordinatorError::InvalidTimeWindow);
+                }
+                if !valid_ecdsa_shape(auth.v, &auth.r, &auth.s) {
+                    return Err(CoordinatorError::LegBindingMismatch);
                 }
             }
             (
@@ -255,16 +296,19 @@ impl SettlementCoordinator {
                 if auth.signature.is_empty() {
                     return Err(CoordinatorError::LegBindingMismatch);
                 }
-                if auth.valid_before > self.plan.expires_at
-                    || auth.valid_before < auth.valid_after.saturating_add(2)
+                if !valid_eip3009_window(auth.valid_after, auth.valid_before, self.plan.expires_at)
                 {
                     return Err(CoordinatorError::InvalidTimeWindow);
                 }
             }
             (
                 StablecoinRailMode::AtomicEip712TransferFrom,
-                LegAuthorizationSubmission::RouterLegSig(_),
-            ) => {}
+                LegAuthorizationSubmission::RouterLegSig(sig),
+            ) => {
+                if !valid_ecdsa_shape(sig.v, &sig.r, &sig.s) {
+                    return Err(CoordinatorError::LegBindingMismatch);
+                }
+            }
             _ => return Err(CoordinatorError::ModeMismatch),
         }
         self.preflight_passed = false;
@@ -358,8 +402,16 @@ impl SettlementCoordinator {
         rpc: &dyn EvmRpcEndpoint,
         now: u64,
     ) -> Result<PreflightResult, CoordinatorError> {
+        // Always clear previous pass status before re-evaluating.
+        self.preflight_passed = false;
         if now > self.plan.expires_at {
             return Err(CoordinatorError::DeadlinePassed);
+        }
+        let chain_id = rpc.chain_id()?;
+        if chain_id != self.plan.asset_spec.chain_id {
+            return Err(CoordinatorError::Settlement(
+                EvmSettlementError::ChainIdMismatch,
+            ));
         }
         let calldata = self.encode_calldata()?;
         let return_data = rpc
@@ -374,27 +426,95 @@ impl SettlementCoordinator {
     }
 }
 
-/// Parses a corporate obligations CSV with header
+/// Splits one RFC-4180 CSV line honoring quoted fields and escaped quotes `""`.
+fn parse_csv_row(line: &str, line_no: usize) -> Result<Vec<String>, CoordinatorError> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                ',' => {
+                    fields.push(current.trim().to_string());
+                    current.clear();
+                    field_started = false;
+                }
+                '"' if !field_started => {
+                    in_quotes = true;
+                    field_started = true;
+                }
+                '"' => {
+                    return Err(CoordinatorError::CsvParse {
+                        line: line_no,
+                        message: "unexpected quote inside unquoted field".into(),
+                    });
+                }
+                _ => {
+                    if !ch.is_whitespace() {
+                        field_started = true;
+                    }
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    if in_quotes {
+        return Err(CoordinatorError::CsvParse {
+            line: line_no,
+            message: "unterminated quoted field".into(),
+        });
+    }
+    fields.push(current.trim().to_string());
+    Ok(fields)
+}
+
+/// Parses a corporate obligations CSV with exact header
 /// `obligation_id,payer_id_hex,payee_id_hex,amount_base_units`.
 pub fn parse_obligations_csv(csv: &str) -> Result<Vec<CorporateObligationInput>, CoordinatorError> {
     let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
     for (idx, raw_line) in csv.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        if line_no == 1 && line.starts_with("obligation_id,") {
+        let cols = parse_csv_row(line, line_no)?;
+        if line_no == 1
+            && cols.len() == 4
+            && cols[0] == "obligation_id"
+            && cols[1] == "payer_id_hex"
+            && cols[2] == "payee_id_hex"
+            && cols[3] == "amount_base_units"
+        {
             continue;
         }
-        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
         if cols.len() != 4 {
             return Err(CoordinatorError::CsvParse {
                 line: line_no,
                 message: "expected 4 columns".into(),
             });
         }
-        let payer_id: Identifier = hex::decode(cols[1])
+        if cols[0].is_empty() || !seen_ids.insert(cols[0].clone()) {
+            return Err(CoordinatorError::CsvParse {
+                line: line_no,
+                message: "empty or duplicate obligation_id".into(),
+            });
+        }
+        let payer_id: Identifier = hex::decode(&cols[1])
             .map_err(|e| CoordinatorError::CsvParse {
                 line: line_no,
                 message: format!("invalid payer hex: {e}"),
@@ -404,7 +524,7 @@ pub fn parse_obligations_csv(csv: &str) -> Result<Vec<CorporateObligationInput>,
                 line: line_no,
                 message: "payer_id must be 32 bytes".into(),
             })?;
-        let payee_id: Identifier = hex::decode(cols[2])
+        let payee_id: Identifier = hex::decode(&cols[2])
             .map_err(|e| CoordinatorError::CsvParse {
                 line: line_no,
                 message: format!("invalid payee hex: {e}"),
@@ -418,14 +538,14 @@ pub fn parse_obligations_csv(csv: &str) -> Result<Vec<CorporateObligationInput>,
             line: line_no,
             message: format!("invalid integer base units: {e}"),
         })?;
-        if cols[0].is_empty() || amount_base_units == 0 || payer_id == payee_id {
+        if amount_base_units == 0 || payer_id == payee_id {
             return Err(CoordinatorError::CsvParse {
                 line: line_no,
-                message: "empty id, zero amount, or self-transfer".into(),
+                message: "zero amount or self-transfer".into(),
             });
         }
         out.push(CorporateObligationInput {
-            obligation_id: cols[0].to_string(),
+            obligation_id: cols[0].clone(),
             payer_id,
             payee_id,
             amount_base_units,
@@ -434,15 +554,31 @@ pub fn parse_obligations_csv(csv: &str) -> Result<Vec<CorporateObligationInput>,
     Ok(out)
 }
 
-/// Formats integer base units as exact fixed-point decimal without floats.
+/// Formats integer base units as exact fixed-point decimal using pure string
+/// digit insertion (overflow-free for all `decimals: u8` from 0..=255).
 fn format_decimal_units(amount: u128, decimals: u8) -> String {
-    if decimals == 0 {
-        return amount.to_string();
+    let digits = amount.to_string();
+    let d = usize::from(decimals);
+    if d == 0 {
+        return digits;
     }
-    let scale = 10_u128.pow(u32::from(decimals));
-    let whole = amount / scale;
-    let frac = amount % scale;
-    format!("{whole}.{frac:0width$}", width = usize::from(decimals))
+    if digits.len() <= d {
+        let zeros = "0".repeat(d - digits.len());
+        format!("0.{zeros}{digits}")
+    } else {
+        let split = digits.len() - d;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    }
+}
+
+/// Formats an EndToEndId within ISO 20022 `Max35Text` (32 hex chars = 128-bit prefix).
+fn iso_end_to_end_id(digest: &[u8; 32]) -> String {
+    hex::encode(&digest[..16])
+}
+
+/// Extracts `YYYY-MM-DD` execution date from an ISO-8601 timestamp.
+fn iso_date_part(datetime_iso: &str) -> &str {
+    datetime_iso.get(..10).unwrap_or("1970-01-01")
 }
 
 fn xml_escape(input: &str) -> String {
@@ -518,9 +654,10 @@ pub fn export_iso20022_pain001_xml(
         legs.len(),
         format_decimal_units(ctrl_sum, decimals)
     );
+    let exec_dt = xml_escape(iso_date_part(creation_datetime_iso));
     for (idx, leg) in legs.iter().enumerate() {
         let amt = format_decimal_units(leg.amount_base_units, decimals);
-        let e2e = hex::encode(leg.instruction_context_digest);
+        let e2e = iso_end_to_end_id(&leg.instruction_context_digest);
         let debtor = hex::encode(leg.payer_id);
         let creditor = hex::encode(leg.payee_id);
         let debtor_evm = hex::encode(leg.payer_address);
@@ -529,11 +666,14 @@ pub fn export_iso20022_pain001_xml(
             "    <PmtInf>\n\
                <PmtInfId>{msg_id}-L{idx}</PmtInfId>\n\
                <PmtMtd>TRF</PmtMtd>\n\
+               <ReqdExctnDt><Dt>{exec_dt}</Dt></ReqdExctnDt>\n\
                <Dbtr><Nm>{debtor}</Nm></Dbtr>\n\
                <DbtrAcct><Id><Othr><Id>0x{debtor_evm}</Id></Othr></Id></DbtrAcct>\n\
+               <DbtrAgt><FinInstnId><Othr><Id>NOTPROVIDED</Id></Othr></FinInstnId></DbtrAgt>\n\
                <CdtTrfTxInf>\n\
                  <PmtId><EndToEndId>{e2e}</EndToEndId></PmtId>\n\
                  <Amt><InstdAmt Ccy=\"{ccy}\">{amt}</InstdAmt></Amt>\n\
+                 <CdtrAgt><FinInstnId><Othr><Id>NOTPROVIDED</Id></Othr></FinInstnId></CdtrAgt>\n\
                  <Cdtr><Nm>{creditor}</Nm></Cdtr>\n\
                  <CdtrAcct><Id><Othr><Id>0x{creditor_evm}</Id></Othr></Id></CdtrAcct>\n\
                </CdtTrfTxInf>\n\
@@ -546,6 +686,8 @@ pub fn export_iso20022_pain001_xml(
 
 /// Exports a settled multilateral net cycle as an ISO 20022 `camt.053.001.08`
 /// Bank-to-Customer Statement reconciliation artifact bound to the EVM `tx_hash`.
+/// Emits `DBIT` and `CRDT` entries per settled leg with account and header
+/// metadata in schema element order.
 pub fn export_iso20022_camt053_xml(
     statement_id: &str,
     creation_datetime_iso: &str,
@@ -556,6 +698,7 @@ pub fn export_iso20022_camt053_xml(
 ) -> String {
     let stmt_id = xml_escape(statement_id);
     let cre_dt = xml_escape(creation_datetime_iso);
+    let dt_part = xml_escape(iso_date_part(creation_datetime_iso));
     let ccy = xml_escape(currency);
     let tx_hex = hex::encode(tx_hash);
     let mut xml = format!(
@@ -565,21 +708,37 @@ pub fn export_iso20022_camt053_xml(
              <GrpHdr><MsgId>{stmt_id}</MsgId><CreDtTm>{cre_dt}</CreDtTm></GrpHdr>\n\
              <Stmt>\n\
                <Id>{stmt_id}</Id>\n\
-               <AddtlStmtInf>evm_tx=0x{tx_hex}</AddtlStmtInf>\n"
+               <CreDtTm>{cre_dt}</CreDtTm>\n\
+               <Acct><Id><Othr><Id>CYCLE-NETTING</Id></Othr></Id><Ccy>{ccy}</Ccy></Acct>\n\
+               <Bal>\n\
+                 <Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp>\n\
+                 <Amt Ccy=\"{ccy}\">0</Amt>\n\
+                 <CdtDbtInd>CRDT</CdtDbtInd>\n\
+                 <Dt><Dt>{dt_part}</Dt></Dt>\n\
+               </Bal>\n"
     );
     for leg in legs {
         let amt = format_decimal_units(leg.amount_base_units, decimals);
-        let e2e = hex::encode(leg.instruction_context_digest);
-        xml.push_str(&format!(
-            "      <Ntry>\n\
-                 <Amt Ccy=\"{ccy}\">{amt}</Amt>\n\
-                 <CdtDbtInd>CRDT</CdtDbtInd>\n\
-                 <Sts><Cd>BOOK</Cd></Sts>\n\
-                 <NtryDtls><TxDtls><Refs><EndToEndId>{e2e}</EndToEndId></Refs></TxDtls></NtryDtls>\n\
-               </Ntry>\n"
-        ));
+        let e2e = iso_end_to_end_id(&leg.instruction_context_digest);
+        let payer_evm = hex::encode(leg.payer_address);
+        let payee_evm = hex::encode(leg.payee_address);
+        for (ind, acct_evm) in [("DBIT", &payer_evm), ("CRDT", &payee_evm)] {
+            xml.push_str(&format!(
+                "      <Ntry>\n\
+                   <Amt Ccy=\"{ccy}\">{amt}</Amt>\n\
+                   <CdtDbtInd>{ind}</CdtDbtInd>\n\
+                   <Sts><Cd>BOOK</Cd></Sts>\n\
+                   <NtryDtls><TxDtls><Refs><EndToEndId>{e2e}</EndToEndId><TxId>{tx_hex}</TxId></Refs><RltdPties><DbtrAcct><Id><Othr><Id>0x{acct_evm}</Id></Othr></Id></DbtrAcct></RltdPties></TxDtls></NtryDtls>\n\
+                 </Ntry>\n"
+            ));
+        }
     }
-    xml.push_str("    </Stmt>\n  </BkToCstmrStmt>\n</Document>\n");
+    xml.push_str(&format!(
+        "      <AddtlStmtInf>evm_tx=0x{tx_hex}</AddtlStmtInf>\n\
+             </Stmt>\n\
+           </BkToCstmrStmt>\n\
+         </Document>\n"
+    ));
     xml
 }
 
@@ -802,7 +961,7 @@ mod tests {
                     valid_before: now + 600,
                     v: 27,
                     r: id(0xAA),
-                    s: id(0xBB),
+                    s: [0x11u8; 32], // low-s valid secp256k1 scalar
                 }),
                 now + 5,
             )

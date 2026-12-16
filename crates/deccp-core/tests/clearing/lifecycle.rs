@@ -1,9 +1,10 @@
 use super::support::{admission, admit, collateral, id, new_book, Defmi, Fixture};
 use deccp_core::{
     collateral_release_context, collateral_seizure_approval_digest, collateral_seizure_context,
-    default_declaration_approval_digest, margin_approval_digest,
-    participant_status_approval_digest, CollateralStatus, DeCcpError, DefaultEvidence,
-    DefmiSettlementReceipt, MarginUpdate, ParticipantStatus,
+    default_declaration_approval_digest, default_fund_return_approval_digest,
+    default_fund_return_context, margin_approval_digest, participant_status_approval_digest,
+    CollateralStatus, DeCcpError, DefaultEvidence, DefmiSettlementReceipt, MarginUpdate,
+    ParticipantStatus,
 };
 
 #[test]
@@ -111,6 +112,39 @@ fn participant_suspend_reactivate_exit_and_collateral_release() {
         book.collateral_lot(&id(50)).unwrap().status,
         CollateralStatus::Released
     );
+
+    // Exit while default_fund_remaining > 0 must still fail!
+    assert_eq!(
+        book.exit_participant(id(16), id(20), id(98), 110, 200, &exit_approval, 113),
+        Err(DeCcpError::ParticipantHasOpenExposure)
+    );
+
+    // Return default fund (40) via quorum approval + DeFMI settlement receipt, then exit cleanly!
+    let df_amount = book.participant(&id(20)).unwrap().default_fund_remaining;
+    let df_approval = fixture.approval(default_fund_return_approval_digest(
+        &id(19),
+        &id(20),
+        df_amount,
+        113,
+        200,
+    ));
+    let df_receipt = DefmiSettlementReceipt {
+        receipt_digest: id(92),
+        context_digest: default_fund_return_context(&id(20), df_amount),
+        finalized_at: 113,
+    };
+    book.return_default_fund(
+        id(19),
+        id(20),
+        113,
+        200,
+        &df_approval,
+        df_receipt,
+        &Defmi,
+        113,
+    )
+    .unwrap();
+    assert_eq!(book.participant(&id(20)).unwrap().default_fund_remaining, 0);
 
     book.exit_participant(id(16), id(20), id(98), 110, 200, &exit_approval, 114)
         .unwrap();

@@ -565,36 +565,63 @@ contract StablecoinNettingRouterTest {
             amount: 92_000_000,
             legContextDigest: keccak256("pvp-eurc-1")
         });
+        bytes32 legsHash = keccak256(abi.encode(legs));
 
         StablecoinNettingRouter.Eip3009Auth[] memory auths =
             new StablecoinNettingRouter.Eip3009Auth[](2);
         auths[0] = _signEip3009For(usdc, ALICE_PK, legs[0].payer, legs[0].payee, legs[0].amount, legs[0].legContextDigest, 0, deadline);
         auths[1] = _signEip3009For(eurc, BOB_PK, legs[1].payer, legs[1].payee, legs[1].amount, legs[1].legContextDigest, 0, deadline);
 
+        // 0. Dropping the counter-currency EURC leg must fail PvP binding check (InvalidSignature)!
+        {
+            bytes32 cDrop = keccak256("pvp-drop-cycle");
+            bytes32 pDrop = keccak256("pvp-drop-prop");
+            bytes32 oDrop = keccak256("pvp-drop-obl");
+            StablecoinNettingRouter.MultiTokenNetLeg[] memory onlyUsdc =
+                new StablecoinNettingRouter.MultiTokenNetLeg[](1);
+            onlyUsdc[0] = legs[0];
+            StablecoinNettingRouter.Eip3009Auth[] memory onlyAuth =
+                new StablecoinNettingRouter.Eip3009Auth[](1);
+            onlyAuth[0] = auths[0];
+            StablecoinNettingRouter.RouterLegSignature[] memory fullBindingOnlyAlice =
+                new StablecoinNettingRouter.RouterLegSignature[](1);
+            fullBindingOnlyAlice[0] = _signPvpBinding(ALICE_PK, cDrop, pDrop, oDrop, legsHash, legs[0], deadline);
+            vm.expectRevert(StablecoinNettingRouter.InvalidSignature.selector);
+            router.executeMultiTokenNetCycleEip3009(
+                cDrop, pDrop, oDrop, deadline, onlyUsdc, onlyAuth, fullBindingOnlyAlice
+            );
+        }
+
         // 1. Freeze second currency (EURC) -> entire PvP reverts atomically; USDC untouched!
+        bytes32 cFail = keccak256("pvp-fail-cycle");
+        bytes32 pFail = keccak256("pvp-fail-prop");
+        bytes32 oFail = keccak256("pvp-fail-obl");
+        StablecoinNettingRouter.RouterLegSignature[] memory failBindings =
+            new StablecoinNettingRouter.RouterLegSignature[](2);
+        failBindings[0] = _signPvpBinding(ALICE_PK, cFail, pFail, oFail, legsHash, legs[0], deadline);
+        failBindings[1] = _signPvpBinding(BOB_PK, cFail, pFail, oFail, legsHash, legs[1], deadline);
+
         eurc.setBlacklisted(bob, true);
         vm.expectRevert(bytes("blacklisted"));
         router.executeMultiTokenNetCycleEip3009(
-            keccak256("pvp-fail-cycle"),
-            keccak256("pvp-fail-prop"),
-            keccak256("pvp-fail-obl"),
-            deadline,
-            legs,
-            auths
+            cFail, pFail, oFail, deadline, legs, auths, failBindings
         );
         require(usdc.balanceOf(alice) == 1_000_000_000, "alice USDC untouched on PvP rollback");
         require(eurc.balanceOf(bob) == 1_000_000_000, "bob EURC untouched on PvP rollback");
-        require(!router.settledCycles(keccak256("pvp-fail-cycle")), "failed cycle not marked settled");
+        require(!router.settledCycles(cFail), "failed cycle not marked settled");
 
         // 2. Unfreeze -> atomic PvP settles both currencies cleanly with zero router TVL!
+        bytes32 cOk = keccak256("pvp-ok-cycle");
+        bytes32 pOk = keccak256("pvp-ok-prop");
+        bytes32 oOk = keccak256("pvp-ok-obl");
+        StablecoinNettingRouter.RouterLegSignature[] memory okBindings =
+            new StablecoinNettingRouter.RouterLegSignature[](2);
+        okBindings[0] = _signPvpBinding(ALICE_PK, cOk, pOk, oOk, legsHash, legs[0], deadline);
+        okBindings[1] = _signPvpBinding(BOB_PK, cOk, pOk, oOk, legsHash, legs[1], deadline);
+
         eurc.setBlacklisted(bob, false);
         router.executeMultiTokenNetCycleEip3009(
-            keccak256("pvp-ok-cycle"),
-            keccak256("pvp-ok-prop"),
-            keccak256("pvp-ok-obl"),
-            deadline,
-            legs,
-            auths
+            cOk, pOk, oOk, deadline, legs, auths, okBindings
         );
         require(usdc.balanceOf(alice) == 900_000_000, "alice paid 100 USDC");
         require(usdc.balanceOf(bob) == 1_100_000_000, "bob received 100 USDC");
@@ -627,9 +654,14 @@ contract StablecoinNettingRouterTest {
             amount: 45_000_000,
             legContextDigest: keccak256("mt-1271-1")
         });
+        bytes32 mtBytesHash = keccak256(abi.encode(legs));
+        bytes32 cBytes = keccak256("mt-bytes-c");
+        bytes32 pBytes = keccak256("mt-bytes-p");
+        bytes32 oBytes = keccak256("mt-bytes-o");
 
         StablecoinNettingRouter.Eip3009BytesAuth[] memory bytesAuths =
             new StablecoinNettingRouter.Eip3009BytesAuth[](2);
+        bytes[] memory pvpBytesBindings = new bytes[](2);
         {
             bytes32 d0 = usdc.transferWithAuthorizationDigest(
                 address(safeAlice), bob, 50_000_000, 0, deadline, legs[0].legContextDigest
@@ -640,6 +672,10 @@ contract StablecoinNettingRouterTest {
                 validBefore: deadline,
                 signature: abi.encodePacked(r0, s0, v0)
             });
+            bytes32 b0 = router.multiTokenLegAuthDigest(cBytes, pBytes, oBytes, mtBytesHash, legs[0], deadline);
+            (uint8 bv0, bytes32 br0, bytes32 bs0) = vm.sign(ALICE_PK, b0);
+            pvpBytesBindings[0] = abi.encodePacked(br0, bs0, bv0);
+
             bytes32 d1 = eurc.transferWithAuthorizationDigest(
                 bob, address(safeAlice), 45_000_000, 0, deadline, legs[1].legContextDigest
             );
@@ -649,19 +685,17 @@ contract StablecoinNettingRouterTest {
                 validBefore: deadline,
                 signature: abi.encodePacked(r1, s1, v1)
             });
+            bytes32 b1 = router.multiTokenLegAuthDigest(cBytes, pBytes, oBytes, mtBytesHash, legs[1], deadline);
+            (uint8 bv1, bytes32 br1, bytes32 bs1) = vm.sign(BOB_PK, b1);
+            pvpBytesBindings[1] = abi.encodePacked(br1, bs1, bv1);
         }
         router.executeMultiTokenNetCycleEip3009Bytes(
-            keccak256("mt-bytes-c"),
-            keccak256("mt-bytes-p"),
-            keccak256("mt-bytes-o"),
-            deadline,
-            legs,
-            bytesAuths
+            cBytes, pBytes, oBytes, deadline, legs, bytesAuths, pvpBytesBindings
         );
         require(usdc.balanceOf(address(safeAlice)) == 450_000_000, "safeAlice paid USDC");
         require(eurc.balanceOf(address(safeAlice)) == 45_000_000, "safeAlice got EURC");
 
-        // Also test multi-token TransferFrom mode!
+        // Also test multi-token TransferFrom mode with full legsHash binding!
         vm.prank(alice);
         usdc.approve(address(router), 20_000_000);
         vm.prank(bob);
@@ -682,36 +716,33 @@ contract StablecoinNettingRouterTest {
             amount: 18_000_000,
             legContextDigest: keccak256("mt-tf-1")
         });
+        bytes32 tfHash = keccak256(abi.encode(tfLegs));
         bytes32 cId = keccak256("mt-tf-c");
         bytes32 pDig = keccak256("mt-tf-p");
         bytes32 oRoot = keccak256("mt-tf-o");
         StablecoinNettingRouter.RouterLegSignature[] memory sigs =
             new StablecoinNettingRouter.RouterLegSignature[](2);
-        {
-            bytes32 d0 = router.routerLegAuthDigest(
-                cId,
-                pDig,
-                oRoot,
-                address(usdc),
-                StablecoinNettingRouter.NetLeg(alice, bob, 20_000_000, tfLegs[0].legContextDigest),
-                deadline
-            );
-            (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(ALICE_PK, d0);
-            sigs[0] = StablecoinNettingRouter.RouterLegSignature(v0, r0, s0);
-            bytes32 d1 = router.routerLegAuthDigest(
-                cId,
-                pDig,
-                oRoot,
-                address(eurc),
-                StablecoinNettingRouter.NetLeg(bob, alice, 18_000_000, tfLegs[1].legContextDigest),
-                deadline
-            );
-            (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(BOB_PK, d1);
-            sigs[1] = StablecoinNettingRouter.RouterLegSignature(v1, r1, s1);
-        }
+        sigs[0] = _signPvpBinding(ALICE_PK, cId, pDig, oRoot, tfHash, tfLegs[0], deadline);
+        sigs[1] = _signPvpBinding(BOB_PK, cId, pDig, oRoot, tfHash, tfLegs[1], deadline);
         router.executeMultiTokenNetCycleTransferFrom(cId, pDig, oRoot, deadline, tfLegs, sigs);
         require(usdc.balanceOf(alice) == 980_000_000, "alice tf USDC");
         require(eurc.balanceOf(alice) == 18_000_000, "alice tf EURC");
+    }
+
+    function _signPvpBinding(
+        uint256 pk,
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        bytes32 legsHash,
+        StablecoinNettingRouter.MultiTokenNetLeg memory leg,
+        uint64 deadline
+    ) internal view returns (StablecoinNettingRouter.RouterLegSignature memory) {
+        bytes32 digest = router.multiTokenLegAuthDigest(
+            cycleId, proposalDigest, obligationRoot, legsHash, leg, deadline
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        return StablecoinNettingRouter.RouterLegSignature(v, r, s);
     }
 
     function test_feeOnTransferAndRebasingTokensRejectedAtomically() public {

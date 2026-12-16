@@ -471,8 +471,61 @@ pub fn compute_multi_token_legs_hash(legs: &[MultiTokenNetLegAbi]) -> [u8; 32] {
     keccak256(&encode_multi_token_legs_abi(legs))
 }
 
+/// EIP-712 `MultiTokenLegAuth` digest matching `StablecoinNettingRouter.multiTokenLegAuthDigest`,
+/// cryptographically binding one payer's leg to the complete multi-currency `legs_hash`.
+#[allow(clippy::too_many_arguments)]
+pub fn multi_token_leg_auth_digest(
+    chain_id: u64,
+    router_address: EvmAddress,
+    cycle_id: [u8; 32],
+    proposal_digest: [u8; 32],
+    obligation_root: [u8; 32],
+    legs_hash: [u8; 32],
+    leg: &MultiTokenNetLegAbi,
+    deadline: u64,
+) -> [u8; 32] {
+    let domain = eip712_domain_separator(
+        "DeFMI StablecoinNettingRouter",
+        "1",
+        chain_id,
+        router_address,
+    );
+    let typehash = keccak256(
+        b"MultiTokenLegAuth(bytes32 cycleId,bytes32 proposalDigest,bytes32 obligationRoot,bytes32 legsHash,address token,address payer,address payee,uint256 amount,bytes32 legContextDigest,uint64 deadline)",
+    );
+    let token_w = word_address(leg.token_address);
+    let payer_w = word_address(leg.payer_address);
+    let payee_w = word_address(leg.payee_address);
+    let amt_w = word_u128(leg.amount_base_units);
+    let dl_w = word_u64(deadline);
+    let struct_hash = keccak256_concat(&[
+        &typehash,
+        &cycle_id,
+        &proposal_digest,
+        &obligation_root,
+        &legs_hash,
+        &token_w,
+        &payer_w,
+        &payee_w,
+        &amt_w,
+        &leg.instruction_context_digest,
+        &dl_w,
+    ]);
+    keccak256_concat(&[b"\x19\x01", &domain, &struct_hash])
+}
+
+/// Validates EIP-3009 open-interval window `(valid_after, valid_before)` without
+/// `u64::MAX` saturation hazards (matching Solidity `validBefore - validAfter >= 2`).
+pub fn valid_eip3009_window(valid_after: u64, valid_before: u64, deadline: u64) -> bool {
+    valid_before <= deadline
+        && valid_before
+            .checked_sub(valid_after)
+            .is_some_and(|span| span >= 2)
+}
+
 /// Encodes calldata for
-/// `executeMultiTokenNetCycleEip3009(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,uint8,bytes32,bytes32)[])`.
+/// `executeMultiTokenNetCycleEip3009(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,uint8,bytes32,bytes32)[],(uint8,bytes32,bytes32)[])`.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_execute_multi_token_net_cycle_eip3009_calldata(
     cycle_id: [u8; 32],
     proposal_digest: [u8; 32],
@@ -480,19 +533,24 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_calldata(
     deadline: u64,
     legs: &[MultiTokenNetLegAbi],
     auths: &[Eip3009AuthCalldata],
+    pvp_bindings: &[RouterLegSigCalldata],
 ) -> Result<Vec<u8>, EvmSettlementError> {
-    if legs.is_empty() || legs.len() != auths.len() {
+    if legs.is_empty() || legs.len() != auths.len() || legs.len() != pvp_bindings.len() {
         return Err(EvmSettlementError::InvalidSettlementPlan);
     }
     let selector = &keccak256(
-        b"executeMultiTokenNetCycleEip3009(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,uint8,bytes32,bytes32)[])",
+        b"executeMultiTokenNetCycleEip3009(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,uint8,bytes32,bytes32)[],(uint8,bytes32,bytes32)[])",
     )[..4];
-    let head_bytes = 6 * 32;
+    let head_bytes = 7 * 32;
     let legs_offset = head_bytes as u64;
     let legs_bytes = 32 + legs.len() * 160;
     let auths_offset = (head_bytes + legs_bytes) as u64;
+    let auths_bytes = 32 + auths.len() * 160;
+    let bindings_offset = (head_bytes + legs_bytes + auths_bytes) as u64;
 
-    let mut out = Vec::with_capacity(4 + head_bytes + legs_bytes + 32 + auths.len() * 160);
+    let mut out = Vec::with_capacity(
+        4 + head_bytes + legs_bytes + auths_bytes + 32 + pvp_bindings.len() * 96,
+    );
     out.extend_from_slice(selector);
     out.extend_from_slice(&cycle_id);
     out.extend_from_slice(&proposal_digest);
@@ -500,6 +558,7 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_calldata(
     out.extend_from_slice(&word_u64(deadline));
     out.extend_from_slice(&word_u64(legs_offset));
     out.extend_from_slice(&word_u64(auths_offset));
+    out.extend_from_slice(&word_u64(bindings_offset));
 
     out.extend_from_slice(&word_u64(legs.len() as u64));
     for leg in legs {
@@ -512,7 +571,7 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_calldata(
 
     out.extend_from_slice(&word_u64(auths.len() as u64));
     for auth in auths {
-        if auth.valid_before > deadline || auth.valid_before < auth.valid_after.saturating_add(2) {
+        if !valid_eip3009_window(auth.valid_after, auth.valid_before, deadline) {
             return Err(EvmSettlementError::InvalidTimeWindow);
         }
         out.extend_from_slice(&word_u64(auth.valid_after));
@@ -520,6 +579,13 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_calldata(
         out.extend_from_slice(&word_u64(u64::from(auth.v)));
         out.extend_from_slice(&auth.r);
         out.extend_from_slice(&auth.s);
+    }
+
+    out.extend_from_slice(&word_u64(pvp_bindings.len() as u64));
+    for binding in pvp_bindings {
+        out.extend_from_slice(&word_u64(u64::from(binding.v)));
+        out.extend_from_slice(&binding.r);
+        out.extend_from_slice(&binding.s);
     }
     Ok(out)
 }
@@ -573,7 +639,8 @@ pub fn encode_execute_multi_token_net_cycle_transfer_from_calldata(
 }
 
 /// Encodes calldata for
-/// `executeMultiTokenNetCycleEip3009Bytes(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,bytes)[])`.
+/// `executeMultiTokenNetCycleEip3009Bytes(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,bytes)[],bytes[])`.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_execute_multi_token_net_cycle_eip3009_bytes_calldata(
     cycle_id: [u8; 32],
     proposal_digest: [u8; 32],
@@ -581,21 +648,18 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_bytes_calldata(
     deadline: u64,
     legs: &[MultiTokenNetLegAbi],
     auths: &[Eip3009BytesAuthCalldata],
+    pvp_bindings: &[Vec<u8>],
 ) -> Result<Vec<u8>, EvmSettlementError> {
-    if legs.is_empty() || legs.len() != auths.len() {
+    if legs.is_empty() || legs.len() != auths.len() || legs.len() != pvp_bindings.len() {
         return Err(EvmSettlementError::InvalidSettlementPlan);
     }
     let selector = &keccak256(
-        b"executeMultiTokenNetCycleEip3009Bytes(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,bytes)[])",
+        b"executeMultiTokenNetCycleEip3009Bytes(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,bytes)[],bytes[])",
     )[..4];
-    let head_bytes = 6 * 32;
-    let legs_offset = head_bytes as u64;
-    let legs_bytes = 32 + legs.len() * 160;
-    let auths_offset = (head_bytes + legs_bytes) as u64;
 
     let mut auth_tuples: Vec<Vec<u8>> = Vec::with_capacity(auths.len());
     for auth in auths {
-        if auth.valid_before > deadline || auth.valid_before < auth.valid_after.saturating_add(2) {
+        if !valid_eip3009_window(auth.valid_after, auth.valid_before, deadline) {
             return Err(EvmSettlementError::InvalidTimeWindow);
         }
         if auth.signature.is_empty() {
@@ -611,8 +675,49 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_bytes_calldata(
         tuple.resize(tuple.len() + (padded_len - auth.signature.len()), 0);
         auth_tuples.push(tuple);
     }
+    let mut auths_section = Vec::new();
+    auths_section.extend_from_slice(&word_u64(auth_tuples.len() as u64));
+    let mut rel_offset = (auth_tuples.len() * 32) as u64;
+    for tuple in &auth_tuples {
+        auths_section.extend_from_slice(&word_u64(rel_offset));
+        rel_offset += tuple.len() as u64;
+    }
+    for tuple in auth_tuples {
+        auths_section.extend_from_slice(&tuple);
+    }
 
-    let mut out = Vec::with_capacity(4 + head_bytes + legs_bytes + 64);
+    let mut binding_items: Vec<Vec<u8>> = Vec::with_capacity(pvp_bindings.len());
+    for binding in pvp_bindings {
+        if binding.is_empty() {
+            return Err(EvmSettlementError::InvalidSettlementPlan);
+        }
+        let padded_len = binding.len().div_ceil(32) * 32;
+        let mut item = Vec::with_capacity(32 + padded_len);
+        item.extend_from_slice(&word_u64(binding.len() as u64));
+        item.extend_from_slice(binding);
+        item.resize(item.len() + (padded_len - binding.len()), 0);
+        binding_items.push(item);
+    }
+    let mut bindings_section = Vec::new();
+    bindings_section.extend_from_slice(&word_u64(binding_items.len() as u64));
+    let mut b_rel_offset = (binding_items.len() * 32) as u64;
+    for item in &binding_items {
+        bindings_section.extend_from_slice(&word_u64(b_rel_offset));
+        b_rel_offset += item.len() as u64;
+    }
+    for item in binding_items {
+        bindings_section.extend_from_slice(&item);
+    }
+
+    let head_bytes = 7 * 32;
+    let legs_offset = head_bytes as u64;
+    let legs_bytes = 32 + legs.len() * 160;
+    let auths_offset = (head_bytes + legs_bytes) as u64;
+    let bindings_offset = (head_bytes + legs_bytes + auths_section.len()) as u64;
+
+    let mut out = Vec::with_capacity(
+        4 + head_bytes + legs_bytes + auths_section.len() + bindings_section.len(),
+    );
     out.extend_from_slice(selector);
     out.extend_from_slice(&cycle_id);
     out.extend_from_slice(&proposal_digest);
@@ -620,6 +725,7 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_bytes_calldata(
     out.extend_from_slice(&word_u64(deadline));
     out.extend_from_slice(&word_u64(legs_offset));
     out.extend_from_slice(&word_u64(auths_offset));
+    out.extend_from_slice(&word_u64(bindings_offset));
 
     out.extend_from_slice(&word_u64(legs.len() as u64));
     for leg in legs {
@@ -629,16 +735,8 @@ pub fn encode_execute_multi_token_net_cycle_eip3009_bytes_calldata(
         out.extend_from_slice(&word_u128(leg.amount_base_units));
         out.extend_from_slice(&leg.instruction_context_digest);
     }
-
-    out.extend_from_slice(&word_u64(auth_tuples.len() as u64));
-    let mut rel_offset = (auth_tuples.len() * 32) as u64;
-    for tuple in &auth_tuples {
-        out.extend_from_slice(&word_u64(rel_offset));
-        rel_offset += tuple.len() as u64;
-    }
-    for tuple in auth_tuples {
-        out.extend_from_slice(&tuple);
-    }
+    out.extend_from_slice(&auths_section);
+    out.extend_from_slice(&bindings_section);
     Ok(out)
 }
 

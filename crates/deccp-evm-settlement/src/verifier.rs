@@ -7,18 +7,20 @@ use deccp_core::{
     AuthoritySet, CcpCapitalization, CollateralLot, ConfidentialGuaranteeClaimRequest,
     ConfidentialGuaranteeFacility, ConfidentialGuaranteeHold, ConfidentialGuaranteeReleaseRequest,
     ConfidentialGuaranteeReservation, DeFmiPort, DefmiSettlementReceipt, Digest32,
-    GuaranteeFacility, GuaranteeReservation, ParticipantAdmission,
+    GuaranteeFacility, GuaranteeReservation, ParticipantAdmission, ZERO,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     abi::{
-        decode_cycle_settled_log, decode_erc20_transfer_log, topic_cycle_settled,
-        topic_erc20_transfer,
+        compute_multi_token_legs_hash, decode_cycle_settled_log, decode_erc20_transfer_log,
+        decode_multi_token_cycle_settled_log, topic_cycle_settled, topic_erc20_transfer,
+        topic_multi_token_cycle_settled, MultiTokenNetLegAbi,
     },
     rpc::MultiRpcQuorumClient,
-    EvmSettlementError, StablecoinRailMode, StablecoinSettlementPlan, ZeroTransferOffsetSettlement,
+    EvmAddress, EvmSettlementError, StablecoinRailMode, StablecoinSettlementPlan,
+    ZeroTransferOffsetSettlement, ZERO_ADDRESS,
 };
 
 const RECEIPT_DOMAIN: &[u8] = b"DEFMI:EVM-SETTLEMENT-RECEIPT:v1";
@@ -55,6 +57,53 @@ pub struct VerifiedEvmSettlement {
     pub tx_hash: [u8; 32],
     pub cycle_settled_log_index: u64,
     pub mode: StablecoinRailMode,
+}
+
+/// Multi-currency PvP settlement plan verified against `MultiTokenCycleSettled`
+/// (Modes 4, 5, 6) and per-token ERC-20 `Transfer` logs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiTokenSettlementPlan {
+    pub chain_id: u64,
+    pub router_address: EvmAddress,
+    pub cycle_id: Digest32,
+    pub proposal_digest: Digest32,
+    pub obligation_root: Digest32,
+    pub expires_at: u64,
+    /// Expected router mode code: 4 (EIP-3009), 5 (EIP-712 TransferFrom), or 6 (EIP-3009 Bytes).
+    pub expected_mode_code: u8,
+    pub legs: Vec<MultiTokenNetLegAbi>,
+}
+
+impl MultiTokenSettlementPlan {
+    pub fn legs_hash(&self) -> [u8; 32] {
+        compute_multi_token_legs_hash(&self.legs)
+    }
+
+    pub fn validate(&self) -> Result<(), EvmSettlementError> {
+        if self.chain_id == 0
+            || self.router_address == ZERO_ADDRESS
+            || [self.cycle_id, self.proposal_digest, self.obligation_root].contains(&ZERO)
+            || self.expires_at == 0
+            || !(4..=6).contains(&self.expected_mode_code)
+            || self.legs.is_empty()
+        {
+            return Err(EvmSettlementError::InvalidSettlementPlan);
+        }
+        let mut seen_ctx = std::collections::BTreeSet::new();
+        for leg in &self.legs {
+            if leg.token_address == ZERO_ADDRESS
+                || leg.payer_address == ZERO_ADDRESS
+                || leg.payee_address == ZERO_ADDRESS
+                || leg.payer_address == leg.payee_address
+                || leg.amount_base_units == 0
+                || leg.instruction_context_digest == ZERO
+                || !seen_ctx.insert(leg.instruction_context_digest)
+            {
+                return Err(EvmSettlementError::InvalidSettlementPlan);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn derive_evm_receipt_digest(
@@ -204,6 +253,155 @@ impl EvmFinalityVerifier {
 
         for leg in &plan.legs {
             let key = (leg.payer_address, leg.payee_address, leg.amount_base_units);
+            let count = observed_transfers
+                .get_mut(&key)
+                .ok_or(EvmSettlementError::MissingTokenTransfer)?;
+            if *count == 0 {
+                return Err(EvmSettlementError::MissingTokenTransfer);
+            }
+            *count -= 1;
+        }
+
+        let receipt_digest = derive_evm_receipt_digest(
+            chain_id,
+            receipt.block_hash,
+            tx_hash,
+            cycle_settled_log_index,
+            plan.proposal_digest,
+        );
+        Ok(VerifiedEvmSettlement {
+            receipt: DefmiSettlementReceipt {
+                receipt_digest,
+                context_digest: plan.proposal_digest,
+                finalized_at: finalized_witness.timestamp,
+            },
+            chain_id,
+            block_number: receipt.block_number,
+            block_hash: receipt.block_hash,
+            included_at: tx_block.timestamp,
+            finalized_block_number: finalized_witness.number,
+            finalized_block_timestamp: finalized_witness.timestamp,
+            tx_hash,
+            cycle_settled_log_index,
+            mode,
+        })
+    }
+
+    /// Verifies a multi-currency PvP settlement executed via
+    /// `executeMultiTokenNetCycle*` (Modes 4, 5, 6), checking multi-RPC quorum
+    /// finality, `MultiTokenCycleSettled` (`legsHash`, `legCount`, `mode`), and
+    /// exact per-token ERC-20 `Transfer` logs across every currency in `plan`.
+    pub fn verify_multi_token_plan_settlement(
+        &self,
+        plan: &MultiTokenSettlementPlan,
+        tx_hash: [u8; 32],
+        now: u64,
+    ) -> Result<VerifiedEvmSettlement, EvmSettlementError> {
+        plan.validate()?;
+        if tx_hash == ZERO {
+            return Err(EvmSettlementError::TransactionNotFound);
+        }
+
+        let chain_id = self.rpc.chain_id()?;
+        if chain_id != plan.chain_id {
+            return Err(EvmSettlementError::ChainIdMismatch);
+        }
+
+        let receipt = self
+            .rpc
+            .transaction_receipt(tx_hash)?
+            .ok_or(EvmSettlementError::TransactionNotFound)?;
+        if receipt.tx_hash != tx_hash || receipt.status != 1 {
+            return Err(EvmSettlementError::TransactionFailed);
+        }
+
+        let latest = self.rpc.block_by_tag("latest")?;
+        if latest.number < receipt.block_number
+            || latest.number - receipt.block_number < self.policy.min_confirmations
+        {
+            return Err(EvmSettlementError::NotFinalized);
+        }
+
+        let finalized_witness = if self.policy.require_finalized_tag {
+            let fin = self.rpc.block_by_tag("finalized")?;
+            if receipt.block_number > fin.number {
+                return Err(EvmSettlementError::NotFinalized);
+            }
+            fin
+        } else {
+            latest.clone()
+        };
+
+        let tx_block = self.rpc.block_by_number(receipt.block_number)?;
+        if tx_block.hash != receipt.block_hash || tx_block.number != receipt.block_number {
+            return Err(EvmSettlementError::BlockHashMismatch);
+        }
+        if tx_block.timestamp == 0 || tx_block.timestamp > plan.expires_at {
+            return Err(EvmSettlementError::CycleExpired);
+        }
+        if tx_block.timestamp > now || finalized_witness.timestamp > now {
+            return Err(EvmSettlementError::TimestampInFuture);
+        }
+        if self.policy.max_receipt_age_seconds > 0
+            && now.saturating_sub(tx_block.timestamp) > self.policy.max_receipt_age_seconds
+        {
+            return Err(EvmSettlementError::ReceiptTooOld);
+        }
+
+        let multi_topic = topic_multi_token_cycle_settled();
+        let transfer_topic = topic_erc20_transfer();
+        let expected_legs_hash = plan.legs_hash();
+        let planned_tokens: std::collections::BTreeSet<EvmAddress> =
+            plan.legs.iter().map(|l| l.token_address).collect();
+
+        let mut matched_cycle: Option<(u64, u8)> = None;
+        let mut observed_transfers: BTreeMap<(EvmAddress, EvmAddress, EvmAddress, u128), usize> =
+            BTreeMap::new();
+
+        for log in &receipt.logs {
+            if log.removed {
+                return Err(EvmSettlementError::ReorgedLog);
+            }
+            if log.address == plan.router_address && log.topics.first() == Some(&multi_topic) {
+                let decoded = decode_multi_token_cycle_settled_log(&log.topics, &log.data)?;
+                if decoded.cycle_id == plan.cycle_id
+                    && decoded.proposal_digest == plan.proposal_digest
+                    && decoded.obligation_root == plan.obligation_root
+                    && decoded.legs_hash == expected_legs_hash
+                    && decoded.leg_count == plan.legs.len() as u64
+                    && decoded.mode == plan.expected_mode_code
+                {
+                    if matched_cycle.is_some() {
+                        return Err(EvmSettlementError::DuplicateCycleEvent);
+                    }
+                    matched_cycle = Some((log.log_index, decoded.mode));
+                }
+            } else if planned_tokens.contains(&log.address)
+                && log.topics.first() == Some(&transfer_topic)
+            {
+                let transfer = decode_erc20_transfer_log(&log.topics, &log.data)?;
+                *observed_transfers
+                    .entry((log.address, transfer.from, transfer.to, transfer.amount))
+                    .or_insert(0) += 1;
+            }
+        }
+
+        let (cycle_settled_log_index, mode_code) =
+            matched_cycle.ok_or(EvmSettlementError::MissingCycleSettledEvent)?;
+        let mode = match mode_code {
+            4 => StablecoinRailMode::AtomicEip3009,
+            5 => StablecoinRailMode::AtomicEip712TransferFrom,
+            6 => StablecoinRailMode::AtomicEip3009Bytes,
+            _ => return Err(EvmSettlementError::InvalidReceiptLog),
+        };
+
+        for leg in &plan.legs {
+            let key = (
+                leg.token_address,
+                leg.payer_address,
+                leg.payee_address,
+                leg.amount_base_units,
+            );
             let count = observed_transfers
                 .get_mut(&key)
                 .ok_or(EvmSettlementError::MissingTokenTransfer)?;

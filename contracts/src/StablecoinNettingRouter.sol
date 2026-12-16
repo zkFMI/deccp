@@ -21,6 +21,10 @@ pragma solidity ^0.8.28;
 ///    - Mode 3 (`executeNetCycleEip3009Bytes`): Circle `FiatTokenV2_2` EIP-3009
 ///      variable-length `bytes signature` supporting ERC-1271 / Safe multisigs.
 
+interface IERC1271 {
+    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4);
+}
+
 interface IERC20Balance {
     function balanceOf(address account) external view returns (uint256);
 }
@@ -67,6 +71,10 @@ contract StablecoinNettingRouter {
     bytes32 public constant ROUTER_LEG_AUTH_TYPEHASH = keccak256(
         "RouterLegAuth(bytes32 cycleId,bytes32 proposalDigest,bytes32 obligationRoot,address token,address payer,address payee,uint256 amount,bytes32 legContextDigest,uint64 deadline)"
     );
+    bytes32 public constant MULTI_TOKEN_LEG_AUTH_TYPEHASH = keccak256(
+        "MultiTokenLegAuth(bytes32 cycleId,bytes32 proposalDigest,bytes32 obligationRoot,bytes32 legsHash,address token,address payer,address payee,uint256 amount,bytes32 legContextDigest,uint64 deadline)"
+    );
+    bytes4 internal constant ERC1271_MAGIC = 0x1626ba7e;
 
     struct NetLeg {
         address payer;
@@ -349,26 +357,71 @@ contract StablecoinNettingRouter {
         );
     }
 
+    /// @notice EIP-712 digest binding one payer's multi-token PvP leg to the
+    ///         complete multi-currency settlement set (`legsHash`), cycle ID,
+    ///         proposal digest, obligation root, and deadline.
+    function multiTokenLegAuthDigest(
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        bytes32 legsHash,
+        MultiTokenNetLeg calldata leg,
+        uint64 deadline
+    ) public view returns (bytes32) {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                MULTI_TOKEN_LEG_AUTH_TYPEHASH,
+                cycleId,
+                proposalDigest,
+                obligationRoot,
+                legsHash,
+                leg.token,
+                leg.payer,
+                leg.payee,
+                leg.amount,
+                leg.legContextDigest,
+                deadline
+            )
+        );
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+    }
+
     /// @notice Mode 4: Atomic multi-currency PvP multilateral net cycle
-    ///         (e.g., USDC x EURC) using EIP-3009 `v/r/s`.
+    ///         (e.g., USDC x EURC) using EIP-3009 `v/r/s` PLUS per-leg EIP-712
+    ///         `MultiTokenLegAuth` bindings over the complete `legsHash`.
     function executeMultiTokenNetCycleEip3009(
         bytes32 cycleId,
         bytes32 proposalDigest,
         bytes32 obligationRoot,
         uint64 deadline,
         MultiTokenNetLeg[] calldata legs,
-        Eip3009Auth[] calldata auths
+        Eip3009Auth[] calldata auths,
+        RouterLegSignature[] calldata pvpBindings
     ) external nonReentrant {
-        if (legs.length != auths.length) revert AuthLengthMismatch();
+        if (legs.length != auths.length || legs.length != pvpBindings.length) {
+            revert AuthLengthMismatch();
+        }
         bytes32 legsHash = _beginMultiTokenCycle(cycleId, proposalDigest, obligationRoot, deadline, legs);
+
+        uint256[] memory routerBalancesBefore = new uint256[](legs.length);
+        for (uint256 i = 0; i < legs.length; ++i) {
+            _validateMultiTokenLeg(legs[i]);
+            routerBalancesBefore[i] = IERC20Balance(legs[i].token).balanceOf(address(this));
+        }
 
         for (uint256 i = 0; i < legs.length; ++i) {
             MultiTokenNetLeg calldata leg = legs[i];
             Eip3009Auth calldata auth = auths[i];
-            _validateMultiTokenLeg(leg);
+            RouterLegSignature calldata binding = pvpBindings[i];
             _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
 
-            uint256 routerBefore = IERC20Balance(leg.token).balanceOf(address(this));
+            bytes32 bindDigest = multiTokenLegAuthDigest(
+                cycleId, proposalDigest, obligationRoot, legsHash, leg, deadline
+            );
+            if (!_verifyEcdsa(bindDigest, leg.payer, binding.v, binding.r, binding.s)) {
+                revert InvalidSignature();
+            }
+
             uint256 payerBefore = IERC20Balance(leg.token).balanceOf(leg.payer);
             uint256 payeeBefore = IERC20Balance(leg.token).balanceOf(leg.payee);
             IEip3009Token(leg.token).transferWithAuthorization(
@@ -383,9 +436,12 @@ contract StablecoinNettingRouter {
                 auth.s
             );
             _verifyExactTransfer(leg.token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
-            _verifyRouterBalanceNeutral(leg.token, routerBefore);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, leg.token, leg.payer, leg.payee, leg.amount);
+        }
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            _verifyRouterBalanceNeutral(legs[i].token, routerBalancesBefore[i]);
         }
 
         emit MultiTokenCycleSettled(
@@ -399,26 +455,41 @@ contract StablecoinNettingRouter {
     }
 
     /// @notice Mode 6: Atomic multi-currency PvP multilateral net cycle using
-    ///         EIP-3009 `bytes signature` (supports ERC-1271 / Safe).
+    ///         EIP-3009 `bytes signature` (supports ERC-1271 / Safe) PLUS
+    ///         per-leg `MultiTokenLegAuth` bindings (EOA or ERC-1271) over `legsHash`.
     function executeMultiTokenNetCycleEip3009Bytes(
         bytes32 cycleId,
         bytes32 proposalDigest,
         bytes32 obligationRoot,
         uint64 deadline,
         MultiTokenNetLeg[] calldata legs,
-        Eip3009BytesAuth[] calldata auths
+        Eip3009BytesAuth[] calldata auths,
+        bytes[] calldata pvpBindings
     ) external nonReentrant {
-        if (legs.length != auths.length) revert AuthLengthMismatch();
+        if (legs.length != auths.length || legs.length != pvpBindings.length) {
+            revert AuthLengthMismatch();
+        }
         bytes32 legsHash = _beginMultiTokenCycle(cycleId, proposalDigest, obligationRoot, deadline, legs);
+
+        uint256[] memory routerBalancesBefore = new uint256[](legs.length);
+        for (uint256 i = 0; i < legs.length; ++i) {
+            _validateMultiTokenLeg(legs[i]);
+            routerBalancesBefore[i] = IERC20Balance(legs[i].token).balanceOf(address(this));
+        }
 
         for (uint256 i = 0; i < legs.length; ++i) {
             MultiTokenNetLeg calldata leg = legs[i];
             Eip3009BytesAuth calldata auth = auths[i];
-            _validateMultiTokenLeg(leg);
             _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
-            if (auth.signature.length == 0) revert InvalidSignature();
+            if (auth.signature.length == 0 || pvpBindings[i].length == 0) revert InvalidSignature();
 
-            uint256 routerBefore = IERC20Balance(leg.token).balanceOf(address(this));
+            bytes32 bindDigest = multiTokenLegAuthDigest(
+                cycleId, proposalDigest, obligationRoot, legsHash, leg, deadline
+            );
+            if (!_verifyFlexibleSignature(bindDigest, leg.payer, pvpBindings[i])) {
+                revert InvalidSignature();
+            }
+
             uint256 payerBefore = IERC20Balance(leg.token).balanceOf(leg.payer);
             uint256 payeeBefore = IERC20Balance(leg.token).balanceOf(leg.payee);
             IEip3009Token(leg.token).transferWithAuthorization(
@@ -431,9 +502,12 @@ contract StablecoinNettingRouter {
                 auth.signature
             );
             _verifyExactTransfer(leg.token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
-            _verifyRouterBalanceNeutral(leg.token, routerBefore);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, leg.token, leg.payer, leg.payee, leg.amount);
+        }
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            _verifyRouterBalanceNeutral(legs[i].token, routerBalancesBefore[i]);
         }
 
         emit MultiTokenCycleSettled(
@@ -447,7 +521,8 @@ contract StablecoinNettingRouter {
     }
 
     /// @notice Mode 5: Atomic multi-currency PvP multilateral net cycle using
-    ///         per-leg EIP-712 payer authorizations plus ERC-20 `transferFrom`.
+    ///         per-leg EIP-712 `MultiTokenLegAuth` payer authorizations (binding
+    ///         the complete `legsHash`) plus ERC-20 `transferFrom`.
     function executeMultiTokenNetCycleTransferFrom(
         bytes32 cycleId,
         bytes32 proposalDigest,
@@ -459,34 +534,33 @@ contract StablecoinNettingRouter {
         if (legs.length != signatures.length) revert AuthLengthMismatch();
         bytes32 legsHash = _beginMultiTokenCycle(cycleId, proposalDigest, obligationRoot, deadline, legs);
 
+        uint256[] memory routerBalancesBefore = new uint256[](legs.length);
+        for (uint256 i = 0; i < legs.length; ++i) {
+            _validateMultiTokenLeg(legs[i]);
+            routerBalancesBefore[i] = IERC20Balance(legs[i].token).balanceOf(address(this));
+        }
+
         for (uint256 i = 0; i < legs.length; ++i) {
             MultiTokenNetLeg calldata leg = legs[i];
             RouterLegSignature calldata sig = signatures[i];
-            _validateMultiTokenLeg(leg);
 
-            bytes32 digest = _routerLegAuthDigestFields(
-                cycleId,
-                proposalDigest,
-                obligationRoot,
-                leg.token,
-                leg.payer,
-                leg.payee,
-                leg.amount,
-                leg.legContextDigest,
-                deadline
+            bytes32 digest = multiTokenLegAuthDigest(
+                cycleId, proposalDigest, obligationRoot, legsHash, leg, deadline
             );
             if (!_verifyEcdsa(digest, leg.payer, sig.v, sig.r, sig.s)) {
                 revert InvalidSignature();
             }
 
-            uint256 routerBefore = IERC20Balance(leg.token).balanceOf(address(this));
             uint256 payerBefore = IERC20Balance(leg.token).balanceOf(leg.payer);
             uint256 payeeBefore = IERC20Balance(leg.token).balanceOf(leg.payee);
             _safeTransferFrom(leg.token, leg.payer, leg.payee, leg.amount);
             _verifyExactTransfer(leg.token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
-            _verifyRouterBalanceNeutral(leg.token, routerBefore);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, leg.token, leg.payer, leg.payee, leg.amount);
+        }
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            _verifyRouterBalanceNeutral(legs[i].token, routerBalancesBefore[i]);
         }
 
         emit MultiTokenCycleSettled(
@@ -499,32 +573,27 @@ contract StablecoinNettingRouter {
         );
     }
 
-    function _routerLegAuthDigestFields(
-        bytes32 cycleId,
-        bytes32 proposalDigest,
-        bytes32 obligationRoot,
-        address token,
-        address payer,
-        address payee,
-        uint256 amount,
-        bytes32 legContextDigest,
-        uint64 deadline
-    ) internal view returns (bytes32) {
-        bytes32 structHash = keccak256(
-            abi.encode(
-                ROUTER_LEG_AUTH_TYPEHASH,
-                cycleId,
-                proposalDigest,
-                obligationRoot,
-                token,
-                payer,
-                payee,
-                amount,
-                legContextDigest,
-                deadline
-            )
-        );
-        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+    function _verifyFlexibleSignature(
+        bytes32 digest,
+        address expectedSigner,
+        bytes calldata signature
+    ) internal view returns (bool) {
+        if (expectedSigner.code.length > 0) {
+            (bool ok, bytes memory ret) = expectedSigner.staticcall(
+                abi.encodeWithSelector(IERC1271.isValidSignature.selector, digest, signature)
+            );
+            return ok && ret.length >= 32 && abi.decode(ret, (bytes4)) == ERC1271_MAGIC;
+        }
+        if (signature.length != 65) return false;
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := calldataload(signature.offset)
+            s := calldataload(add(signature.offset, 32))
+            v := byte(0, calldataload(add(signature.offset, 64)))
+        }
+        return _verifyEcdsa(digest, expectedSigner, v, r, s);
     }
 
     function _beginCycle(
@@ -622,7 +691,7 @@ contract StablecoinNettingRouter {
         uint64 deadline
     ) internal pure {
         if (validBefore > deadline) revert CycleExpired();
-        if (validBefore < validAfter + 2) revert InvalidTimeWindow();
+        if (validBefore <= validAfter || validBefore - validAfter < 2) revert InvalidTimeWindow();
     }
 
     function _verifyExactTransfer(

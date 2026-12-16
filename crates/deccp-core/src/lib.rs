@@ -1595,7 +1595,9 @@ impl ClearingBook {
         if self.eligible_collateral(&request.participant_id, now)? < required {
             return Err(DeCcpError::InsufficientCollateral);
         }
-        if required < self.unsettled_risk(&id_key(&request.participant_id))? {
+        if required < self.unsettled_risk(&id_key(&request.participant_id))?
+            || required < self.open_cycle_payable_risk(&request.participant_id)?
+        {
             return Err(DeCcpError::InsufficientMargin);
         }
         let account = self
@@ -2968,7 +2970,82 @@ impl ClearingBook {
         self.consume_operation(&operation_id)
     }
 
-    fn participant_has_open_exposure(&self, participant_id: &Identifier) -> bool {
+    fn open_cycle_payable_risk(&self, participant_id: &Identifier) -> Result<u128, DeCcpError> {
+        self.obligations
+            .values()
+            .filter(|ob| {
+                ob.payer_id == *participant_id
+                    && self
+                        .cycles
+                        .get(&id_key(&ob.cycle_id))
+                        .is_some_and(|c| c.status == CycleStatus::Open)
+            })
+            .try_fold(0_u128, |acc, ob| {
+                acc.checked_add(ob.amount)
+                    .ok_or(DeCcpError::ArithmeticOverflow)
+            })
+    }
+
+    /// Quorum-authorized return of a participant's default fund contribution
+    /// once all margin, collateral, obligations, and guarantee holds are zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn return_default_fund<P: DeFmiPort>(
+        &mut self,
+        operation_id: Identifier,
+        participant_id: Identifier,
+        signed_at: u64,
+        valid_until: u64,
+        approval: &QuorumApproval,
+        receipt: DefmiSettlementReceipt,
+        defmi: &P,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        if [operation_id, participant_id, receipt.receipt_digest].contains(&ZERO)
+            || !executes_within(signed_at, valid_until, now)
+            || self.operation_used(&operation_id)
+        {
+            return Err(DeCcpError::InvalidParticipant);
+        }
+        let participant = self
+            .participants
+            .get(&id_key(&participant_id))
+            .ok_or(DeCcpError::UnknownParticipant)?;
+        if !matches!(
+            participant.status,
+            ParticipantStatus::Active | ParticipantStatus::Suspended
+        ) {
+            return Err(DeCcpError::ParticipantNotActive);
+        }
+        if participant.default_fund_remaining == 0 {
+            return Err(DeCcpError::InvalidParticipant);
+        }
+        if self.participant_has_non_fund_exposure(&participant_id) {
+            return Err(DeCcpError::ParticipantHasOpenExposure);
+        }
+        let amount = participant.default_fund_remaining;
+        let statement = default_fund_return_approval_digest(
+            &operation_id,
+            &participant_id,
+            amount,
+            signed_at,
+            valid_until,
+        );
+        self.authorities.verify(&statement, approval, now)?;
+        let expected_context = default_fund_return_context(&participant_id, amount);
+        if receipt.context_digest != expected_context {
+            return Err(DeCcpError::InvalidSettlementReceipt);
+        }
+        defmi
+            .verify_settlement(&expected_context, &receipt, now)
+            .map_err(DeCcpError::DeFmiEvidenceRejected)?;
+        self.participants
+            .get_mut(&id_key(&participant_id))
+            .ok_or(DeCcpError::UnknownParticipant)?
+            .default_fund_remaining = 0;
+        self.consume_operation(&operation_id)
+    }
+
+    fn participant_has_non_fund_exposure(&self, participant_id: &Identifier) -> bool {
         if self
             .margins
             .get(&id_key(participant_id))
@@ -3015,6 +3092,15 @@ impl ClearingBook {
             return true;
         }
         false
+    }
+
+    fn participant_has_open_exposure(&self, participant_id: &Identifier) -> bool {
+        if self.participant_has_non_fund_exposure(participant_id) {
+            return true;
+        }
+        self.participants
+            .get(&id_key(participant_id))
+            .is_some_and(|p| p.default_fund_remaining > 0)
     }
 
     /// Releases an unencumbered `Available` collateral lot once DeFMI settles
@@ -3111,10 +3197,14 @@ impl ClearingBook {
             return Err(DeCcpError::CollateralUnavailable);
         }
         let owner_id = lot.owner_id;
+        let lot_eligible = lot.eligible_value()?;
         let case = self
             .defaults
             .get(&id_key(&case_id))
             .ok_or(DeCcpError::UnknownDefault)?;
+        if case.resolution.is_some() {
+            return Err(DeCcpError::DefaultAlreadyResolved);
+        }
         if case.evidence.participant_id != owner_id {
             return Err(DeCcpError::InvalidCollateral);
         }
@@ -3144,6 +3234,18 @@ impl ClearingBook {
             .get_mut(&id_key(&lot_id))
             .ok_or(DeCcpError::UnknownCollateral)?
             .status = CollateralStatus::Seized;
+        // Deduct seized eligible value from encumbered margin so the same
+        // collateral cannot be double-counted in a subsequent default waterfall.
+        if let Some(margin) = self.margins.get_mut(&id_key(&owner_id)) {
+            let deduction = lot_eligible.min(margin.encumbered_collateral);
+            margin.encumbered_collateral -= deduction;
+            if margin.initial_margin > margin.encumbered_collateral {
+                margin.initial_margin = margin.encumbered_collateral;
+            }
+            margin.variation_margin = margin
+                .encumbered_collateral
+                .saturating_sub(margin.initial_margin);
+        }
         self.consume_operation(&operation_id)
     }
 
@@ -3215,6 +3317,32 @@ pub fn participant_status_approval_digest(
             participant_id,
             status_tag,
             reason_digest,
+            &signed_at.to_be_bytes(),
+            &valid_until.to_be_bytes(),
+        ],
+    )
+}
+
+pub fn default_fund_return_context(participant_id: &Identifier, amount: u128) -> Digest32 {
+    digest_fields(
+        b"DECCP:DEFAULT-FUND-RETURN:v1",
+        &[participant_id, &amount.to_be_bytes()],
+    )
+}
+
+pub fn default_fund_return_approval_digest(
+    operation_id: &Identifier,
+    participant_id: &Identifier,
+    amount: u128,
+    signed_at: u64,
+    valid_until: u64,
+) -> Digest32 {
+    digest_fields(
+        b"DECCP:DEFAULT-FUND-RETURN-APPROVAL:v1",
+        &[
+            operation_id,
+            participant_id,
+            &amount.to_be_bytes(),
             &signed_at.to_be_bytes(),
             &valid_until.to_be_bytes(),
         ],

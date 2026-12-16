@@ -14,8 +14,9 @@ pub use abi::{
     encode_execute_multi_token_net_cycle_eip3009_calldata,
     encode_execute_multi_token_net_cycle_transfer_from_calldata,
     encode_execute_net_cycle_eip3009_bytes_calldata, encode_execute_net_cycle_eip3009_calldata,
-    encode_execute_net_cycle_transfer_from_calldata, router_leg_auth_digest, topic_cycle_settled,
-    topic_erc20_transfer, topic_leg_settled, topic_multi_token_cycle_settled, DecodedCycleSettled,
+    encode_execute_net_cycle_transfer_from_calldata, multi_token_leg_auth_digest,
+    router_leg_auth_digest, topic_cycle_settled, topic_erc20_transfer, topic_leg_settled,
+    topic_multi_token_cycle_settled, valid_eip3009_window, DecodedCycleSettled,
     DecodedErc20Transfer, DecodedMultiTokenCycleSettled, Eip3009AuthCalldata,
     Eip3009BytesAuthCalldata, MultiTokenNetLegAbi, RouterLegSigCalldata,
 };
@@ -38,7 +39,7 @@ pub use spec::{
 };
 pub use verifier::{
     derive_evm_receipt_digest, EvmCycleSettlementPort, EvmFinalityPolicy, EvmFinalityVerifier,
-    VerifiedEvmSettlement,
+    MultiTokenSettlementPlan, VerifiedEvmSettlement,
 };
 
 use thiserror::Error;
