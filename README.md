@@ -160,7 +160,12 @@ network without weakening DeCCP's internal invariants.
 
 ```text
 crates/
-└── deccp-core/     Clearing, margin, netting, guarantees, defaults, snapshots
+├── deccp-core/             Clearing, margin, netting, guarantees, defaults, snapshots
+└── deccp-evm-settlement/   Balance-neutral EVM settlement planner, multi-RPC quorum verifier, Circle USDC/EURC domain presets
+contracts/
+├── src/StablecoinNettingRouter.sol   Immutable zero-TVL EIP-3009 / EIP-712 / ERC-1271 netting router
+├── test/                             Foundry unit & invariant tests
+└── scripts/                          Testnet deployment & rehearsal scripts (separate from offline CI)
 ```
 
 ## Enterprise PoC

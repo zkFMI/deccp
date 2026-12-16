@@ -191,6 +191,7 @@ pub struct Eip3009BytesAuthCalldata {
     pub signature: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_cycle_head_and_legs(
     out: &mut Vec<u8>,
     selector: &[u8],
