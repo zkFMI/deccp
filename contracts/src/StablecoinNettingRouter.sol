@@ -54,6 +54,9 @@ contract StablecoinNettingRouter {
     uint8 public constant MODE_EIP3009 = 1;
     uint8 public constant MODE_EIP712_TRANSFER_FROM = 2;
     uint8 public constant MODE_EIP3009_BYTES = 3;
+    uint8 public constant MODE_MULTI_EIP3009 = 4;
+    uint8 public constant MODE_MULTI_EIP712_TRANSFER_FROM = 5;
+    uint8 public constant MODE_MULTI_EIP3009_BYTES = 6;
 
     bytes32 public constant EIP712_DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
@@ -66,6 +69,14 @@ contract StablecoinNettingRouter {
     );
 
     struct NetLeg {
+        address payer;
+        address payee;
+        uint256 amount;
+        bytes32 legContextDigest;
+    }
+
+    struct MultiTokenNetLeg {
+        address token;
         address payer;
         address payee;
         uint256 amount;
@@ -115,12 +126,22 @@ contract StablecoinNettingRouter {
         uint8 mode
     );
 
+    event MultiTokenCycleSettled(
+        bytes32 indexed cycleId,
+        bytes32 indexed proposalDigest,
+        bytes32 indexed obligationRoot,
+        bytes32 legsHash,
+        uint256 legCount,
+        uint8 mode
+    );
+
     error ReentrantCall();
     error InvalidCycleParams();
     error CycleExpired();
     error InvalidTimeWindow();
     error AlreadySettled();
     error InvalidLeg();
+    error DuplicateLegContext();
     error AuthLengthMismatch();
     error InvalidSignature();
     error TransferFailed();
@@ -193,6 +214,7 @@ contract StablecoinNettingRouter {
             _validateLeg(leg);
             _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
 
+            uint256 payerBefore = IERC20Balance(token).balanceOf(leg.payer);
             uint256 payeeBefore = IERC20Balance(token).balanceOf(leg.payee);
             IEip3009Token(token).transferWithAuthorization(
                 leg.payer,
@@ -205,7 +227,7 @@ contract StablecoinNettingRouter {
                 auth.r,
                 auth.s
             );
-            _verifyExactDelivery(token, leg.payee, payeeBefore, leg.amount);
+            _verifyExactTransfer(token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, token, leg.payer, leg.payee, leg.amount);
         }
@@ -245,6 +267,7 @@ contract StablecoinNettingRouter {
             _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
             if (auth.signature.length == 0) revert InvalidSignature();
 
+            uint256 payerBefore = IERC20Balance(token).balanceOf(leg.payer);
             uint256 payeeBefore = IERC20Balance(token).balanceOf(leg.payee);
             IEip3009Token(token).transferWithAuthorization(
                 leg.payer,
@@ -255,7 +278,7 @@ contract StablecoinNettingRouter {
                 leg.legContextDigest,
                 auth.signature
             );
-            _verifyExactDelivery(token, leg.payee, payeeBefore, leg.amount);
+            _verifyExactTransfer(token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, token, leg.payer, leg.payee, leg.amount);
         }
@@ -306,9 +329,10 @@ contract StablecoinNettingRouter {
                 revert InvalidSignature();
             }
 
+            uint256 payerBefore = IERC20Balance(token).balanceOf(leg.payer);
             uint256 payeeBefore = IERC20Balance(token).balanceOf(leg.payee);
             _safeTransferFrom(token, leg.payer, leg.payee, leg.amount);
-            _verifyExactDelivery(token, leg.payee, payeeBefore, leg.amount);
+            _verifyExactTransfer(token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
 
             emit LegSettled(proposalDigest, leg.legContextDigest, token, leg.payer, leg.payee, leg.amount);
         }
@@ -323,6 +347,184 @@ contract StablecoinNettingRouter {
             legs.length,
             MODE_EIP712_TRANSFER_FROM
         );
+    }
+
+    /// @notice Mode 4: Atomic multi-currency PvP multilateral net cycle
+    ///         (e.g., USDC x EURC) using EIP-3009 `v/r/s`.
+    function executeMultiTokenNetCycleEip3009(
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        uint64 deadline,
+        MultiTokenNetLeg[] calldata legs,
+        Eip3009Auth[] calldata auths
+    ) external nonReentrant {
+        if (legs.length != auths.length) revert AuthLengthMismatch();
+        bytes32 legsHash = _beginMultiTokenCycle(cycleId, proposalDigest, obligationRoot, deadline, legs);
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            MultiTokenNetLeg calldata leg = legs[i];
+            Eip3009Auth calldata auth = auths[i];
+            _validateMultiTokenLeg(leg);
+            _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
+
+            uint256 routerBefore = IERC20Balance(leg.token).balanceOf(address(this));
+            uint256 payerBefore = IERC20Balance(leg.token).balanceOf(leg.payer);
+            uint256 payeeBefore = IERC20Balance(leg.token).balanceOf(leg.payee);
+            IEip3009Token(leg.token).transferWithAuthorization(
+                leg.payer,
+                leg.payee,
+                leg.amount,
+                auth.validAfter,
+                auth.validBefore,
+                leg.legContextDigest,
+                auth.v,
+                auth.r,
+                auth.s
+            );
+            _verifyExactTransfer(leg.token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
+            _verifyRouterBalanceNeutral(leg.token, routerBefore);
+
+            emit LegSettled(proposalDigest, leg.legContextDigest, leg.token, leg.payer, leg.payee, leg.amount);
+        }
+
+        emit MultiTokenCycleSettled(
+            cycleId,
+            proposalDigest,
+            obligationRoot,
+            legsHash,
+            legs.length,
+            MODE_MULTI_EIP3009
+        );
+    }
+
+    /// @notice Mode 6: Atomic multi-currency PvP multilateral net cycle using
+    ///         EIP-3009 `bytes signature` (supports ERC-1271 / Safe).
+    function executeMultiTokenNetCycleEip3009Bytes(
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        uint64 deadline,
+        MultiTokenNetLeg[] calldata legs,
+        Eip3009BytesAuth[] calldata auths
+    ) external nonReentrant {
+        if (legs.length != auths.length) revert AuthLengthMismatch();
+        bytes32 legsHash = _beginMultiTokenCycle(cycleId, proposalDigest, obligationRoot, deadline, legs);
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            MultiTokenNetLeg calldata leg = legs[i];
+            Eip3009BytesAuth calldata auth = auths[i];
+            _validateMultiTokenLeg(leg);
+            _validateEip3009Window(auth.validAfter, auth.validBefore, deadline);
+            if (auth.signature.length == 0) revert InvalidSignature();
+
+            uint256 routerBefore = IERC20Balance(leg.token).balanceOf(address(this));
+            uint256 payerBefore = IERC20Balance(leg.token).balanceOf(leg.payer);
+            uint256 payeeBefore = IERC20Balance(leg.token).balanceOf(leg.payee);
+            IEip3009Token(leg.token).transferWithAuthorization(
+                leg.payer,
+                leg.payee,
+                leg.amount,
+                auth.validAfter,
+                auth.validBefore,
+                leg.legContextDigest,
+                auth.signature
+            );
+            _verifyExactTransfer(leg.token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
+            _verifyRouterBalanceNeutral(leg.token, routerBefore);
+
+            emit LegSettled(proposalDigest, leg.legContextDigest, leg.token, leg.payer, leg.payee, leg.amount);
+        }
+
+        emit MultiTokenCycleSettled(
+            cycleId,
+            proposalDigest,
+            obligationRoot,
+            legsHash,
+            legs.length,
+            MODE_MULTI_EIP3009_BYTES
+        );
+    }
+
+    /// @notice Mode 5: Atomic multi-currency PvP multilateral net cycle using
+    ///         per-leg EIP-712 payer authorizations plus ERC-20 `transferFrom`.
+    function executeMultiTokenNetCycleTransferFrom(
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        uint64 deadline,
+        MultiTokenNetLeg[] calldata legs,
+        RouterLegSignature[] calldata signatures
+    ) external nonReentrant {
+        if (legs.length != signatures.length) revert AuthLengthMismatch();
+        bytes32 legsHash = _beginMultiTokenCycle(cycleId, proposalDigest, obligationRoot, deadline, legs);
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            MultiTokenNetLeg calldata leg = legs[i];
+            RouterLegSignature calldata sig = signatures[i];
+            _validateMultiTokenLeg(leg);
+
+            bytes32 digest = _routerLegAuthDigestFields(
+                cycleId,
+                proposalDigest,
+                obligationRoot,
+                leg.token,
+                leg.payer,
+                leg.payee,
+                leg.amount,
+                leg.legContextDigest,
+                deadline
+            );
+            if (!_verifyEcdsa(digest, leg.payer, sig.v, sig.r, sig.s)) {
+                revert InvalidSignature();
+            }
+
+            uint256 routerBefore = IERC20Balance(leg.token).balanceOf(address(this));
+            uint256 payerBefore = IERC20Balance(leg.token).balanceOf(leg.payer);
+            uint256 payeeBefore = IERC20Balance(leg.token).balanceOf(leg.payee);
+            _safeTransferFrom(leg.token, leg.payer, leg.payee, leg.amount);
+            _verifyExactTransfer(leg.token, leg.payer, payerBefore, leg.payee, payeeBefore, leg.amount);
+            _verifyRouterBalanceNeutral(leg.token, routerBefore);
+
+            emit LegSettled(proposalDigest, leg.legContextDigest, leg.token, leg.payer, leg.payee, leg.amount);
+        }
+
+        emit MultiTokenCycleSettled(
+            cycleId,
+            proposalDigest,
+            obligationRoot,
+            legsHash,
+            legs.length,
+            MODE_MULTI_EIP712_TRANSFER_FROM
+        );
+    }
+
+    function _routerLegAuthDigestFields(
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        address token,
+        address payer,
+        address payee,
+        uint256 amount,
+        bytes32 legContextDigest,
+        uint64 deadline
+    ) internal view returns (bytes32) {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                ROUTER_LEG_AUTH_TYPEHASH,
+                cycleId,
+                proposalDigest,
+                obligationRoot,
+                token,
+                payer,
+                payee,
+                amount,
+                legContextDigest,
+                deadline
+            )
+        );
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
     }
 
     function _beginCycle(
@@ -345,9 +547,59 @@ contract StablecoinNettingRouter {
         if (block.timestamp > deadline) revert CycleExpired();
         if (settledProposals[proposalDigest] || settledCycles[cycleId]) revert AlreadySettled();
 
+        for (uint256 i = 0; i < legs.length; ++i) {
+            for (uint256 j = 0; j < i; ++j) {
+                if (legs[j].legContextDigest == legs[i].legContextDigest) {
+                    revert DuplicateLegContext();
+                }
+            }
+        }
         settledProposals[proposalDigest] = true;
         settledCycles[cycleId] = true;
         legsHash = keccak256(abi.encode(legs));
+    }
+
+    function _beginMultiTokenCycle(
+        bytes32 cycleId,
+        bytes32 proposalDigest,
+        bytes32 obligationRoot,
+        uint64 deadline,
+        MultiTokenNetLeg[] calldata legs
+    ) internal returns (bytes32 legsHash) {
+        if (
+            cycleId == bytes32(0) ||
+            proposalDigest == bytes32(0) ||
+            obligationRoot == bytes32(0) ||
+            legs.length == 0
+        ) {
+            revert InvalidCycleParams();
+        }
+        if (block.timestamp > deadline) revert CycleExpired();
+        if (settledProposals[proposalDigest] || settledCycles[cycleId]) revert AlreadySettled();
+
+        for (uint256 i = 0; i < legs.length; ++i) {
+            for (uint256 j = 0; j < i; ++j) {
+                if (legs[j].legContextDigest == legs[i].legContextDigest) {
+                    revert DuplicateLegContext();
+                }
+            }
+        }
+        settledProposals[proposalDigest] = true;
+        settledCycles[cycleId] = true;
+        legsHash = keccak256(abi.encode(legs));
+    }
+
+    function _validateMultiTokenLeg(MultiTokenNetLeg calldata leg) internal pure {
+        if (
+            leg.token == address(0) ||
+            leg.payer == address(0) ||
+            leg.payee == address(0) ||
+            leg.payer == leg.payee ||
+            leg.amount == 0 ||
+            leg.legContextDigest == bytes32(0)
+        ) {
+            revert InvalidLeg();
+        }
     }
 
     function _validateLeg(NetLeg calldata leg) internal pure {
@@ -373,14 +625,22 @@ contract StablecoinNettingRouter {
         if (validBefore < validAfter + 2) revert InvalidTimeWindow();
     }
 
-    function _verifyExactDelivery(
+    function _verifyExactTransfer(
         address token,
+        address payer,
+        uint256 payerBefore,
         address payee,
         uint256 payeeBefore,
         uint256 expectedAmount
     ) internal view {
+        uint256 payerAfter = IERC20Balance(token).balanceOf(payer);
         uint256 payeeAfter = IERC20Balance(token).balanceOf(payee);
-        if (payeeAfter < payeeBefore || payeeAfter - payeeBefore != expectedAmount) {
+        if (
+            payerAfter > payerBefore ||
+            payerBefore - payerAfter != expectedAmount ||
+            payeeAfter < payeeBefore ||
+            payeeAfter - payeeBefore != expectedAmount
+        ) {
             revert ExactDeliveryMismatch();
         }
     }

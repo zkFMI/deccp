@@ -975,6 +975,10 @@ impl ClearingBook {
         self.participants.get(&id_key(participant_id))
     }
 
+    pub fn collateral_lot(&self, lot_id: &Identifier) -> Option<&CollateralLot> {
+        self.collateral.get(&id_key(lot_id))
+    }
+
     pub fn margin(&self, participant_id: &Identifier) -> Option<&MarginAccount> {
         self.margins.get(&id_key(participant_id))
     }
@@ -1551,19 +1555,43 @@ impl ClearingBook {
         approval: &QuorumApproval,
         now: u64,
     ) -> Result<(), DeCcpError> {
-        self.active_participant(&request.participant_id, now)?;
+        let participant = self
+            .participants
+            .get(&id_key(&request.participant_id))
+            .ok_or(DeCcpError::UnknownParticipant)?;
+        let required = request
+            .initial_margin
+            .checked_add(request.variation_margin)
+            .ok_or(DeCcpError::ArithmeticOverflow)?;
+        let current_encumbered = self
+            .margins
+            .get(&id_key(&request.participant_id))
+            .ok_or(DeCcpError::UnknownParticipant)?
+            .encumbered_collateral;
+        match participant.status {
+            ParticipantStatus::Active => {
+                if participant.eligibility.valid_until < now {
+                    return Err(DeCcpError::ParticipantNotActive);
+                }
+            }
+            ParticipantStatus::Suspended => {
+                // Suspended members may only wind down encumbered margin, never expand it.
+                if required > current_encumbered {
+                    return Err(DeCcpError::ParticipantNotActive);
+                }
+            }
+            ParticipantStatus::Defaulted | ParticipantStatus::Exited => {
+                return Err(DeCcpError::ParticipantNotActive);
+            }
+        }
         if request.operation_id == ZERO
-            || request.initial_margin == 0
+            || (request.initial_margin == 0 && request.variation_margin > 0)
             || self.operation_used(&request.operation_id)
         {
             return Err(DeCcpError::InvalidMargin);
         }
         let statement = request.statement_digest();
         self.authorities.verify(&statement, approval, now)?;
-        let required = request
-            .initial_margin
-            .checked_add(request.variation_margin)
-            .ok_or(DeCcpError::ArithmeticOverflow)?;
         if self.eligible_collateral(&request.participant_id, now)? < required {
             return Err(DeCcpError::InsufficientCollateral);
         }
@@ -2632,7 +2660,16 @@ impl ClearingBook {
         {
             return Err(DeCcpError::InvalidDefault);
         }
-        self.active_participant(&evidence.participant_id, now)?;
+        let participant = self
+            .participants
+            .get(&id_key(&evidence.participant_id))
+            .ok_or(DeCcpError::UnknownParticipant)?;
+        if !matches!(
+            participant.status,
+            ParticipantStatus::Active | ParticipantStatus::Suspended
+        ) {
+            return Err(DeCcpError::ParticipantNotActive);
+        }
         let statement =
             default_declaration_approval_digest(&operation_id, &case_id, &evidence, valid_until);
         self.authorities.verify(&statement, approval, now)?;
@@ -2799,6 +2836,317 @@ impl ClearingBook {
         Ok(())
     }
 
+    /// Quorum-authorized suspension of an active clearing participant.
+    /// Suspended participants cannot submit new obligations, post collateral,
+    /// or open new guarantee holds while existing positions wind down.
+    #[allow(clippy::too_many_arguments)]
+    pub fn suspend_participant(
+        &mut self,
+        operation_id: Identifier,
+        participant_id: Identifier,
+        reason_digest: Digest32,
+        signed_at: u64,
+        valid_until: u64,
+        approval: &QuorumApproval,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        self.transition_participant_status(
+            operation_id,
+            participant_id,
+            ParticipantStatus::Suspended,
+            reason_digest,
+            signed_at,
+            valid_until,
+            approval,
+            now,
+        )
+    }
+
+    /// Quorum-authorized reactivation of a suspended clearing participant whose
+    /// eligibility attestation is still valid at `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reactivate_participant(
+        &mut self,
+        operation_id: Identifier,
+        participant_id: Identifier,
+        reason_digest: Digest32,
+        signed_at: u64,
+        valid_until: u64,
+        approval: &QuorumApproval,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        self.transition_participant_status(
+            operation_id,
+            participant_id,
+            ParticipantStatus::Active,
+            reason_digest,
+            signed_at,
+            valid_until,
+            approval,
+            now,
+        )
+    }
+
+    /// Quorum-authorized orderly exit of an active or suspended participant
+    /// once all encumbered margin, available collateral lots, open/closed cycle
+    /// obligations, and active guarantee holds are cleared.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exit_participant(
+        &mut self,
+        operation_id: Identifier,
+        participant_id: Identifier,
+        reason_digest: Digest32,
+        signed_at: u64,
+        valid_until: u64,
+        approval: &QuorumApproval,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        self.transition_participant_status(
+            operation_id,
+            participant_id,
+            ParticipantStatus::Exited,
+            reason_digest,
+            signed_at,
+            valid_until,
+            approval,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition_participant_status(
+        &mut self,
+        operation_id: Identifier,
+        participant_id: Identifier,
+        target: ParticipantStatus,
+        reason_digest: Digest32,
+        signed_at: u64,
+        valid_until: u64,
+        approval: &QuorumApproval,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        if [operation_id, participant_id, reason_digest].contains(&ZERO)
+            || !executes_within(signed_at, valid_until, now)
+            || self.operation_used(&operation_id)
+        {
+            return Err(DeCcpError::InvalidParticipant);
+        }
+        let participant = self
+            .participants
+            .get(&id_key(&participant_id))
+            .ok_or(DeCcpError::UnknownParticipant)?;
+        match (participant.status, target) {
+            (ParticipantStatus::Active, ParticipantStatus::Suspended) => {}
+            (ParticipantStatus::Suspended, ParticipantStatus::Active) => {
+                if participant.eligibility.valid_until < now {
+                    return Err(DeCcpError::ParticipantNotActive);
+                }
+            }
+            (
+                ParticipantStatus::Active | ParticipantStatus::Suspended,
+                ParticipantStatus::Exited,
+            ) => {
+                if self.participant_has_open_exposure(&participant_id) {
+                    return Err(DeCcpError::ParticipantHasOpenExposure);
+                }
+            }
+            _ => return Err(DeCcpError::InvalidParticipant),
+        }
+        let statement = participant_status_approval_digest(
+            &operation_id,
+            &participant_id,
+            target,
+            &reason_digest,
+            signed_at,
+            valid_until,
+        );
+        self.authorities.verify(&statement, approval, now)?;
+        self.participants
+            .get_mut(&id_key(&participant_id))
+            .ok_or(DeCcpError::UnknownParticipant)?
+            .status = target;
+        self.consume_operation(&operation_id)
+    }
+
+    fn participant_has_open_exposure(&self, participant_id: &Identifier) -> bool {
+        if self
+            .margins
+            .get(&id_key(participant_id))
+            .is_some_and(|m| m.encumbered_collateral > 0)
+        {
+            return true;
+        }
+        if self
+            .collateral
+            .values()
+            .any(|lot| lot.owner_id == *participant_id && lot.status == CollateralStatus::Available)
+        {
+            return true;
+        }
+        if self.obligations.values().any(|ob| {
+            (ob.payer_id == *participant_id || ob.payee_id == *participant_id)
+                && self
+                    .cycles
+                    .get(&id_key(&ob.cycle_id))
+                    .is_some_and(|c| c.status != CycleStatus::Settled)
+        }) {
+            return true;
+        }
+        if self.guarantee_holds.values().any(|hold| {
+            matches!(
+                hold.status,
+                GuaranteeHoldStatus::Reserved | GuaranteeHoldStatus::Bound
+            ) && self
+                .guarantee_facilities
+                .get(&id_key(&hold.facility_id))
+                .is_some_and(|f| f.guarantor_id == *participant_id)
+        }) {
+            return true;
+        }
+        if self.confidential_guarantee_holds.values().any(|hold| {
+            matches!(
+                hold.status,
+                GuaranteeHoldStatus::Reserved | GuaranteeHoldStatus::Bound
+            ) && self
+                .confidential_guarantee_facilities
+                .get(&id_key(&hold.facility_id))
+                .is_some_and(|f| f.guarantor_id == *participant_id)
+        }) {
+            return true;
+        }
+        false
+    }
+
+    /// Releases an unencumbered `Available` collateral lot once DeFMI settles
+    /// the release back to the participant. Refuses to drop remaining eligible
+    /// collateral below the member's encumbered margin requirement.
+    pub fn release_collateral<P: DeFmiPort>(
+        &mut self,
+        operation_id: Identifier,
+        lot_id: Identifier,
+        receipt: DefmiSettlementReceipt,
+        defmi: &P,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        if [operation_id, lot_id, receipt.receipt_digest].contains(&ZERO)
+            || self.operation_used(&operation_id)
+        {
+            return Err(DeCcpError::ReplayOrStaleOperation);
+        }
+        let lot = self
+            .collateral
+            .get(&id_key(&lot_id))
+            .ok_or(DeCcpError::UnknownCollateral)?;
+        if lot.status != CollateralStatus::Available {
+            return Err(DeCcpError::CollateralUnavailable);
+        }
+        let owner_id = lot.owner_id;
+        let lot_eligible = if lot.valid_until >= now {
+            lot.eligible_value()?
+        } else {
+            0
+        };
+        let owner = self
+            .participants
+            .get(&id_key(&owner_id))
+            .ok_or(DeCcpError::UnknownParticipant)?;
+        if matches!(
+            owner.status,
+            ParticipantStatus::Defaulted | ParticipantStatus::Exited
+        ) {
+            return Err(DeCcpError::ParticipantNotActive);
+        }
+        let total_eligible = self.eligible_collateral(&owner_id, now)?;
+        let remaining_eligible = total_eligible
+            .checked_sub(lot_eligible)
+            .ok_or(DeCcpError::InvalidState)?;
+        let encumbered = self
+            .margins
+            .get(&id_key(&owner_id))
+            .ok_or(DeCcpError::UnknownParticipant)?
+            .encumbered_collateral;
+        if remaining_eligible < encumbered {
+            return Err(DeCcpError::InsufficientCollateral);
+        }
+        let expected_context = collateral_release_context(&lot_id, &owner_id);
+        if receipt.context_digest != expected_context {
+            return Err(DeCcpError::InvalidSettlementReceipt);
+        }
+        defmi
+            .verify_settlement(&expected_context, &receipt, now)
+            .map_err(DeCcpError::DeFmiEvidenceRejected)?;
+        self.collateral
+            .get_mut(&id_key(&lot_id))
+            .ok_or(DeCcpError::UnknownCollateral)?
+            .status = CollateralStatus::Released;
+        self.consume_operation(&operation_id)
+    }
+
+    /// Quorum-authorized seizure of a defaulted participant's `Available`
+    /// collateral lot backed by a DeFMI seizure settlement receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seize_collateral<P: DeFmiPort>(
+        &mut self,
+        operation_id: Identifier,
+        lot_id: Identifier,
+        case_id: Identifier,
+        signed_at: u64,
+        valid_until: u64,
+        approval: &QuorumApproval,
+        receipt: DefmiSettlementReceipt,
+        defmi: &P,
+        now: u64,
+    ) -> Result<(), DeCcpError> {
+        if [operation_id, lot_id, case_id, receipt.receipt_digest].contains(&ZERO)
+            || !executes_within(signed_at, valid_until, now)
+            || self.operation_used(&operation_id)
+        {
+            return Err(DeCcpError::InvalidCollateral);
+        }
+        let lot = self
+            .collateral
+            .get(&id_key(&lot_id))
+            .ok_or(DeCcpError::UnknownCollateral)?;
+        if lot.status != CollateralStatus::Available {
+            return Err(DeCcpError::CollateralUnavailable);
+        }
+        let owner_id = lot.owner_id;
+        let case = self
+            .defaults
+            .get(&id_key(&case_id))
+            .ok_or(DeCcpError::UnknownDefault)?;
+        if case.evidence.participant_id != owner_id {
+            return Err(DeCcpError::InvalidCollateral);
+        }
+        let owner = self
+            .participants
+            .get(&id_key(&owner_id))
+            .ok_or(DeCcpError::UnknownParticipant)?;
+        if owner.status != ParticipantStatus::Defaulted {
+            return Err(DeCcpError::InvalidDefault);
+        }
+        let statement = collateral_seizure_approval_digest(
+            &operation_id,
+            &lot_id,
+            &case_id,
+            signed_at,
+            valid_until,
+        );
+        self.authorities.verify(&statement, approval, now)?;
+        let expected_context = collateral_seizure_context(&lot_id, &case_id);
+        if receipt.context_digest != expected_context {
+            return Err(DeCcpError::InvalidSettlementReceipt);
+        }
+        defmi
+            .verify_settlement(&expected_context, &receipt, now)
+            .map_err(DeCcpError::DeFmiEvidenceRejected)?;
+        self.collateral
+            .get_mut(&id_key(&lot_id))
+            .ok_or(DeCcpError::UnknownCollateral)?
+            .status = CollateralStatus::Seized;
+        self.consume_operation(&operation_id)
+    }
+
     fn active_participant(
         &self,
         participant_id: &Identifier,
@@ -2844,6 +3192,60 @@ impl ClearingBook {
         }
         Ok(())
     }
+}
+
+pub fn participant_status_approval_digest(
+    operation_id: &Identifier,
+    participant_id: &Identifier,
+    target: ParticipantStatus,
+    reason_digest: &Digest32,
+    signed_at: u64,
+    valid_until: u64,
+) -> Digest32 {
+    let status_tag: &[u8] = match target {
+        ParticipantStatus::Active => b"active",
+        ParticipantStatus::Suspended => b"suspended",
+        ParticipantStatus::Defaulted => b"defaulted",
+        ParticipantStatus::Exited => b"exited",
+    };
+    digest_fields(
+        b"DECCP:PARTICIPANT-STATUS:v1",
+        &[
+            operation_id,
+            participant_id,
+            status_tag,
+            reason_digest,
+            &signed_at.to_be_bytes(),
+            &valid_until.to_be_bytes(),
+        ],
+    )
+}
+
+pub fn collateral_release_context(lot_id: &Identifier, owner_id: &Identifier) -> Digest32 {
+    digest_fields(b"DECCP:COLLATERAL-RELEASE:v1", &[lot_id, owner_id])
+}
+
+pub fn collateral_seizure_context(lot_id: &Identifier, case_id: &Identifier) -> Digest32 {
+    digest_fields(b"DECCP:COLLATERAL-SEIZURE:v1", &[lot_id, case_id])
+}
+
+pub fn collateral_seizure_approval_digest(
+    operation_id: &Identifier,
+    lot_id: &Identifier,
+    case_id: &Identifier,
+    signed_at: u64,
+    valid_until: u64,
+) -> Digest32 {
+    digest_fields(
+        b"DECCP:COLLATERAL-SEIZURE-APPROVAL:v1",
+        &[
+            operation_id,
+            lot_id,
+            case_id,
+            &signed_at.to_be_bytes(),
+            &valid_until.to_be_bytes(),
+        ],
+    )
 }
 
 /// The one rule for a time someone signed: it is set and consensus time has
@@ -3261,6 +3663,12 @@ pub enum DeCcpError {
     UnknownParticipant,
     #[error("participant is not active or its eligibility expired")]
     ParticipantNotActive,
+    #[error("participant still has open collateral, obligations, margin, or guarantee holds")]
+    ParticipantHasOpenExposure,
+    #[error("collateral lot is unknown")]
+    UnknownCollateral,
+    #[error("collateral lot is not available")]
+    CollateralUnavailable,
     #[error("eligibility rejected: {0}")]
     EligibilityRejected(String),
     #[error("DeFMI evidence rejected: {0}")]

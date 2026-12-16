@@ -57,6 +57,14 @@ pub trait EvmRpcEndpoint: Send + Sync {
         &self,
         tx_hash: [u8; 32],
     ) -> Result<Option<EvmTxReceipt>, EvmSettlementError>;
+
+    /// Executes a stateless `eth_call` preflight simulation against `"latest"`
+    /// state before broadcasting a settlement transaction.
+    fn eth_call(&self, _to: EvmAddress, _calldata: &[u8]) -> Result<Vec<u8>, EvmSettlementError> {
+        Err(EvmSettlementError::RpcError(
+            "eth_call not implemented by endpoint".into(),
+        ))
+    }
 }
 
 /// Real HTTP/HTTPS Ethereum JSON-RPC 2.0 client reusing a single `ureq::Agent`.
@@ -154,6 +162,19 @@ impl EvmRpcEndpoint for HttpJsonRpcClient {
             return Ok(None);
         }
         parse_tx_receipt(&val).map(Some)
+    }
+
+    fn eth_call(&self, to: EvmAddress, calldata: &[u8]) -> Result<Vec<u8>, EvmSettlementError> {
+        let to_hex = format!("0x{}", hex::encode(to));
+        let data_hex = format!("0x{}", hex::encode(calldata));
+        let val = self.call(
+            "eth_call",
+            json!([{ "to": to_hex, "data": data_hex }, "latest"]),
+        )?;
+        let s = val
+            .as_str()
+            .ok_or_else(|| EvmSettlementError::RpcDecode("eth_call result not string".into()))?;
+        parse_hex_bytes(s)
     }
 }
 

@@ -31,6 +31,10 @@ pub fn topic_cycle_settled() -> [u8; 32] {
     keccak256(b"CycleSettled(bytes32,bytes32,bytes32,address,bytes32,uint256,uint8)")
 }
 
+pub fn topic_multi_token_cycle_settled() -> [u8; 32] {
+    keccak256(b"MultiTokenCycleSettled(bytes32,bytes32,bytes32,bytes32,uint256,uint8)")
+}
+
 pub fn topic_leg_settled() -> [u8; 32] {
     keccak256(b"LegSettled(bytes32,bytes32,address,address,address,uint256)")
 }
@@ -423,6 +427,237 @@ pub fn decode_cycle_settled_log(
         proposal_digest: topics[2],
         obligation_root: topics[3],
         token_address,
+        legs_hash,
+        leg_count,
+        mode,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MultiTokenNetLegAbi {
+    pub token_address: EvmAddress,
+    pub payer_address: EvmAddress,
+    pub payee_address: EvmAddress,
+    pub amount_base_units: u128,
+    pub instruction_context_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodedMultiTokenCycleSettled {
+    pub cycle_id: [u8; 32],
+    pub proposal_digest: [u8; 32],
+    pub obligation_root: [u8; 32],
+    pub legs_hash: [u8; 32],
+    pub leg_count: u64,
+    pub mode: u8,
+}
+
+/// Exact match to Solidity `keccak256(abi.encode(MultiTokenNetLeg[]))`.
+pub fn encode_multi_token_legs_abi(legs: &[MultiTokenNetLegAbi]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + legs.len() * 160);
+    out.extend_from_slice(&word_u64(32));
+    out.extend_from_slice(&word_u64(legs.len() as u64));
+    for leg in legs {
+        out.extend_from_slice(&word_address(leg.token_address));
+        out.extend_from_slice(&word_address(leg.payer_address));
+        out.extend_from_slice(&word_address(leg.payee_address));
+        out.extend_from_slice(&word_u128(leg.amount_base_units));
+        out.extend_from_slice(&leg.instruction_context_digest);
+    }
+    out
+}
+
+pub fn compute_multi_token_legs_hash(legs: &[MultiTokenNetLegAbi]) -> [u8; 32] {
+    keccak256(&encode_multi_token_legs_abi(legs))
+}
+
+/// Encodes calldata for
+/// `executeMultiTokenNetCycleEip3009(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,uint8,bytes32,bytes32)[])`.
+pub fn encode_execute_multi_token_net_cycle_eip3009_calldata(
+    cycle_id: [u8; 32],
+    proposal_digest: [u8; 32],
+    obligation_root: [u8; 32],
+    deadline: u64,
+    legs: &[MultiTokenNetLegAbi],
+    auths: &[Eip3009AuthCalldata],
+) -> Result<Vec<u8>, EvmSettlementError> {
+    if legs.is_empty() || legs.len() != auths.len() {
+        return Err(EvmSettlementError::InvalidSettlementPlan);
+    }
+    let selector = &keccak256(
+        b"executeMultiTokenNetCycleEip3009(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,uint8,bytes32,bytes32)[])",
+    )[..4];
+    let head_bytes = 6 * 32;
+    let legs_offset = head_bytes as u64;
+    let legs_bytes = 32 + legs.len() * 160;
+    let auths_offset = (head_bytes + legs_bytes) as u64;
+
+    let mut out = Vec::with_capacity(4 + head_bytes + legs_bytes + 32 + auths.len() * 160);
+    out.extend_from_slice(selector);
+    out.extend_from_slice(&cycle_id);
+    out.extend_from_slice(&proposal_digest);
+    out.extend_from_slice(&obligation_root);
+    out.extend_from_slice(&word_u64(deadline));
+    out.extend_from_slice(&word_u64(legs_offset));
+    out.extend_from_slice(&word_u64(auths_offset));
+
+    out.extend_from_slice(&word_u64(legs.len() as u64));
+    for leg in legs {
+        out.extend_from_slice(&word_address(leg.token_address));
+        out.extend_from_slice(&word_address(leg.payer_address));
+        out.extend_from_slice(&word_address(leg.payee_address));
+        out.extend_from_slice(&word_u128(leg.amount_base_units));
+        out.extend_from_slice(&leg.instruction_context_digest);
+    }
+
+    out.extend_from_slice(&word_u64(auths.len() as u64));
+    for auth in auths {
+        if auth.valid_before > deadline || auth.valid_before < auth.valid_after.saturating_add(2) {
+            return Err(EvmSettlementError::InvalidTimeWindow);
+        }
+        out.extend_from_slice(&word_u64(auth.valid_after));
+        out.extend_from_slice(&word_u64(auth.valid_before));
+        out.extend_from_slice(&word_u64(u64::from(auth.v)));
+        out.extend_from_slice(&auth.r);
+        out.extend_from_slice(&auth.s);
+    }
+    Ok(out)
+}
+
+/// Encodes calldata for
+/// `executeMultiTokenNetCycleTransferFrom(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint8,bytes32,bytes32)[])`.
+pub fn encode_execute_multi_token_net_cycle_transfer_from_calldata(
+    cycle_id: [u8; 32],
+    proposal_digest: [u8; 32],
+    obligation_root: [u8; 32],
+    deadline: u64,
+    legs: &[MultiTokenNetLegAbi],
+    sigs: &[RouterLegSigCalldata],
+) -> Result<Vec<u8>, EvmSettlementError> {
+    if legs.is_empty() || legs.len() != sigs.len() {
+        return Err(EvmSettlementError::InvalidSettlementPlan);
+    }
+    let selector = &keccak256(
+        b"executeMultiTokenNetCycleTransferFrom(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint8,bytes32,bytes32)[])",
+    )[..4];
+    let head_bytes = 6 * 32;
+    let legs_offset = head_bytes as u64;
+    let legs_bytes = 32 + legs.len() * 160;
+    let sigs_offset = (head_bytes + legs_bytes) as u64;
+
+    let mut out = Vec::with_capacity(4 + head_bytes + legs_bytes + 32 + sigs.len() * 96);
+    out.extend_from_slice(selector);
+    out.extend_from_slice(&cycle_id);
+    out.extend_from_slice(&proposal_digest);
+    out.extend_from_slice(&obligation_root);
+    out.extend_from_slice(&word_u64(deadline));
+    out.extend_from_slice(&word_u64(legs_offset));
+    out.extend_from_slice(&word_u64(sigs_offset));
+
+    out.extend_from_slice(&word_u64(legs.len() as u64));
+    for leg in legs {
+        out.extend_from_slice(&word_address(leg.token_address));
+        out.extend_from_slice(&word_address(leg.payer_address));
+        out.extend_from_slice(&word_address(leg.payee_address));
+        out.extend_from_slice(&word_u128(leg.amount_base_units));
+        out.extend_from_slice(&leg.instruction_context_digest);
+    }
+
+    out.extend_from_slice(&word_u64(sigs.len() as u64));
+    for sig in sigs {
+        out.extend_from_slice(&word_u64(u64::from(sig.v)));
+        out.extend_from_slice(&sig.r);
+        out.extend_from_slice(&sig.s);
+    }
+    Ok(out)
+}
+
+/// Encodes calldata for
+/// `executeMultiTokenNetCycleEip3009Bytes(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,bytes)[])`.
+pub fn encode_execute_multi_token_net_cycle_eip3009_bytes_calldata(
+    cycle_id: [u8; 32],
+    proposal_digest: [u8; 32],
+    obligation_root: [u8; 32],
+    deadline: u64,
+    legs: &[MultiTokenNetLegAbi],
+    auths: &[Eip3009BytesAuthCalldata],
+) -> Result<Vec<u8>, EvmSettlementError> {
+    if legs.is_empty() || legs.len() != auths.len() {
+        return Err(EvmSettlementError::InvalidSettlementPlan);
+    }
+    let selector = &keccak256(
+        b"executeMultiTokenNetCycleEip3009Bytes(bytes32,bytes32,bytes32,uint64,(address,address,address,uint256,bytes32)[],(uint256,uint256,bytes)[])",
+    )[..4];
+    let head_bytes = 6 * 32;
+    let legs_offset = head_bytes as u64;
+    let legs_bytes = 32 + legs.len() * 160;
+    let auths_offset = (head_bytes + legs_bytes) as u64;
+
+    let mut auth_tuples: Vec<Vec<u8>> = Vec::with_capacity(auths.len());
+    for auth in auths {
+        if auth.valid_before > deadline || auth.valid_before < auth.valid_after.saturating_add(2) {
+            return Err(EvmSettlementError::InvalidTimeWindow);
+        }
+        if auth.signature.is_empty() {
+            return Err(EvmSettlementError::InvalidSettlementPlan);
+        }
+        let padded_len = auth.signature.len().div_ceil(32) * 32;
+        let mut tuple = Vec::with_capacity(96 + 32 + padded_len);
+        tuple.extend_from_slice(&word_u64(auth.valid_after));
+        tuple.extend_from_slice(&word_u64(auth.valid_before));
+        tuple.extend_from_slice(&word_u64(96));
+        tuple.extend_from_slice(&word_u64(auth.signature.len() as u64));
+        tuple.extend_from_slice(&auth.signature);
+        tuple.resize(tuple.len() + (padded_len - auth.signature.len()), 0);
+        auth_tuples.push(tuple);
+    }
+
+    let mut out = Vec::with_capacity(4 + head_bytes + legs_bytes + 64);
+    out.extend_from_slice(selector);
+    out.extend_from_slice(&cycle_id);
+    out.extend_from_slice(&proposal_digest);
+    out.extend_from_slice(&obligation_root);
+    out.extend_from_slice(&word_u64(deadline));
+    out.extend_from_slice(&word_u64(legs_offset));
+    out.extend_from_slice(&word_u64(auths_offset));
+
+    out.extend_from_slice(&word_u64(legs.len() as u64));
+    for leg in legs {
+        out.extend_from_slice(&word_address(leg.token_address));
+        out.extend_from_slice(&word_address(leg.payer_address));
+        out.extend_from_slice(&word_address(leg.payee_address));
+        out.extend_from_slice(&word_u128(leg.amount_base_units));
+        out.extend_from_slice(&leg.instruction_context_digest);
+    }
+
+    out.extend_from_slice(&word_u64(auth_tuples.len() as u64));
+    let mut rel_offset = (auth_tuples.len() * 32) as u64;
+    for tuple in &auth_tuples {
+        out.extend_from_slice(&word_u64(rel_offset));
+        rel_offset += tuple.len() as u64;
+    }
+    for tuple in auth_tuples {
+        out.extend_from_slice(&tuple);
+    }
+    Ok(out)
+}
+
+pub fn decode_multi_token_cycle_settled_log(
+    topics: &[[u8; 32]],
+    data: &[u8],
+) -> Result<DecodedMultiTokenCycleSettled, EvmSettlementError> {
+    if topics.len() != 4 || topics[0] != topic_multi_token_cycle_settled() || data.len() != 96 {
+        return Err(EvmSettlementError::InvalidReceiptLog);
+    }
+    let mut legs_hash = [0u8; 32];
+    legs_hash.copy_from_slice(&data[0..32]);
+    let leg_count = decode_u64_word(&data[32..64])?;
+    let mode_u64 = decode_u64_word(&data[64..96])?;
+    let mode = u8::try_from(mode_u64).map_err(|_| EvmSettlementError::InvalidReceiptLog)?;
+    Ok(DecodedMultiTokenCycleSettled {
+        cycle_id: topics[1],
+        proposal_digest: topics[2],
+        obligation_root: topics[3],
         legs_hash,
         leg_count,
         mode,

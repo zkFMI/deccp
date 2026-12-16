@@ -10,6 +10,8 @@ mod cycles;
 mod defaults;
 #[path = "clearing/guarantees.rs"]
 mod guarantees;
+#[path = "clearing/lifecycle.rs"]
+mod lifecycle;
 #[path = "clearing/restore.rs"]
 mod restore;
 #[path = "clearing/support.rs"]

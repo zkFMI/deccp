@@ -183,11 +183,54 @@ contract TestEip3009Stablecoin {
         require(!authorizationState[from][nonce], "authorization used");
     }
 
-    function _transfer(address from, address to, uint256 amount) internal {
+    function _transfer(address from, address to, uint256 amount) internal virtual {
         require(balanceOf[from] >= amount, "insufficient balance");
         balanceOf[from] -= amount;
         balanceOf[to] += amount;
         emit Transfer(from, to, amount);
+    }
+}
+
+/// @notice Fee-on-transfer ERC-20 + EIP-3009 test fixture (1% transfer fee).
+contract FeeOnTransferStablecoin is TestEip3009Stablecoin {
+    address public feeSink;
+
+    constructor(address _feeSink) {
+        feeSink = _feeSink;
+    }
+
+    function _transfer(address from, address to, uint256 amount) internal override {
+        require(balanceOf[from] >= amount, "insufficient balance");
+        uint256 fee = amount / 100;
+        if (fee == 0 && amount > 0) fee = 1;
+        balanceOf[from] -= amount;
+        balanceOf[to] += (amount - fee);
+        balanceOf[feeSink] += fee;
+        emit Transfer(from, to, amount - fee);
+    }
+}
+
+/// @notice Rebasing/drift ERC-20 test fixture where payer loses extra 1 unit.
+contract RebasingDriftStablecoin is TestEip3009Stablecoin {
+    function _transfer(address from, address to, uint256 amount) internal override {
+        require(balanceOf[from] >= amount + 1, "insufficient balance");
+        balanceOf[from] -= (amount + 1);
+        balanceOf[to] += amount;
+        emit Transfer(from, to, amount);
+    }
+}
+
+/// @notice ERC-1271 wallet returning wrong magic or reverting on signature checks.
+contract BadErc1271Wallet is IERC1271 {
+    bool public immutable shouldRevert;
+
+    constructor(bool _shouldRevert) {
+        shouldRevert = _shouldRevert;
+    }
+
+    function isValidSignature(bytes32, bytes calldata) external view returns (bytes4) {
+        if (shouldRevert) revert("1271 wallet rejected");
+        return 0xdeadbeef;
     }
 }
 
@@ -499,6 +542,311 @@ contract StablecoinNettingRouterTest {
             legs,
             atStart
         );
+    }
+
+    function test_multiTokenAtomicPvpUsdcEurcAndRollback() public {
+        TestEip3009Stablecoin eurc = new TestEip3009Stablecoin();
+        eurc.mint(bob, 1_000_000_000);
+
+        uint64 deadline = uint64(block.timestamp + 600);
+        StablecoinNettingRouter.MultiTokenNetLeg[] memory legs =
+            new StablecoinNettingRouter.MultiTokenNetLeg[](2);
+        legs[0] = StablecoinNettingRouter.MultiTokenNetLeg({
+            token: address(usdc),
+            payer: alice,
+            payee: bob,
+            amount: 100_000_000,
+            legContextDigest: keccak256("pvp-usdc-0")
+        });
+        legs[1] = StablecoinNettingRouter.MultiTokenNetLeg({
+            token: address(eurc),
+            payer: bob,
+            payee: alice,
+            amount: 92_000_000,
+            legContextDigest: keccak256("pvp-eurc-1")
+        });
+
+        StablecoinNettingRouter.Eip3009Auth[] memory auths =
+            new StablecoinNettingRouter.Eip3009Auth[](2);
+        auths[0] = _signEip3009For(usdc, ALICE_PK, legs[0].payer, legs[0].payee, legs[0].amount, legs[0].legContextDigest, 0, deadline);
+        auths[1] = _signEip3009For(eurc, BOB_PK, legs[1].payer, legs[1].payee, legs[1].amount, legs[1].legContextDigest, 0, deadline);
+
+        // 1. Freeze second currency (EURC) -> entire PvP reverts atomically; USDC untouched!
+        eurc.setBlacklisted(bob, true);
+        vm.expectRevert(bytes("blacklisted"));
+        router.executeMultiTokenNetCycleEip3009(
+            keccak256("pvp-fail-cycle"),
+            keccak256("pvp-fail-prop"),
+            keccak256("pvp-fail-obl"),
+            deadline,
+            legs,
+            auths
+        );
+        require(usdc.balanceOf(alice) == 1_000_000_000, "alice USDC untouched on PvP rollback");
+        require(eurc.balanceOf(bob) == 1_000_000_000, "bob EURC untouched on PvP rollback");
+        require(!router.settledCycles(keccak256("pvp-fail-cycle")), "failed cycle not marked settled");
+
+        // 2. Unfreeze -> atomic PvP settles both currencies cleanly with zero router TVL!
+        eurc.setBlacklisted(bob, false);
+        router.executeMultiTokenNetCycleEip3009(
+            keccak256("pvp-ok-cycle"),
+            keccak256("pvp-ok-prop"),
+            keccak256("pvp-ok-obl"),
+            deadline,
+            legs,
+            auths
+        );
+        require(usdc.balanceOf(alice) == 900_000_000, "alice paid 100 USDC");
+        require(usdc.balanceOf(bob) == 1_100_000_000, "bob received 100 USDC");
+        require(eurc.balanceOf(bob) == 908_000_000, "bob paid 92 EURC");
+        require(eurc.balanceOf(alice) == 92_000_000, "alice received 92 EURC");
+        require(usdc.balanceOf(address(router)) == 0, "router zero USDC TVL");
+        require(eurc.balanceOf(address(router)) == 0, "router zero EURC TVL");
+    }
+
+    function test_multiTokenTransferFromAndEip3009BytesModes() public {
+        TestEip3009Stablecoin eurc = new TestEip3009Stablecoin();
+        TestErc1271Wallet safeAlice = new TestErc1271Wallet(alice);
+        usdc.mint(address(safeAlice), 500_000_000);
+        eurc.mint(bob, 500_000_000);
+
+        uint64 deadline = uint64(block.timestamp + 600);
+        StablecoinNettingRouter.MultiTokenNetLeg[] memory legs =
+            new StablecoinNettingRouter.MultiTokenNetLeg[](2);
+        legs[0] = StablecoinNettingRouter.MultiTokenNetLeg({
+            token: address(usdc),
+            payer: address(safeAlice),
+            payee: bob,
+            amount: 50_000_000,
+            legContextDigest: keccak256("mt-1271-0")
+        });
+        legs[1] = StablecoinNettingRouter.MultiTokenNetLeg({
+            token: address(eurc),
+            payer: bob,
+            payee: address(safeAlice),
+            amount: 45_000_000,
+            legContextDigest: keccak256("mt-1271-1")
+        });
+
+        StablecoinNettingRouter.Eip3009BytesAuth[] memory bytesAuths =
+            new StablecoinNettingRouter.Eip3009BytesAuth[](2);
+        {
+            bytes32 d0 = usdc.transferWithAuthorizationDigest(
+                address(safeAlice), bob, 50_000_000, 0, deadline, legs[0].legContextDigest
+            );
+            (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(ALICE_PK, d0);
+            bytesAuths[0] = StablecoinNettingRouter.Eip3009BytesAuth({
+                validAfter: 0,
+                validBefore: deadline,
+                signature: abi.encodePacked(r0, s0, v0)
+            });
+            bytes32 d1 = eurc.transferWithAuthorizationDigest(
+                bob, address(safeAlice), 45_000_000, 0, deadline, legs[1].legContextDigest
+            );
+            (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(BOB_PK, d1);
+            bytesAuths[1] = StablecoinNettingRouter.Eip3009BytesAuth({
+                validAfter: 0,
+                validBefore: deadline,
+                signature: abi.encodePacked(r1, s1, v1)
+            });
+        }
+        router.executeMultiTokenNetCycleEip3009Bytes(
+            keccak256("mt-bytes-c"),
+            keccak256("mt-bytes-p"),
+            keccak256("mt-bytes-o"),
+            deadline,
+            legs,
+            bytesAuths
+        );
+        require(usdc.balanceOf(address(safeAlice)) == 450_000_000, "safeAlice paid USDC");
+        require(eurc.balanceOf(address(safeAlice)) == 45_000_000, "safeAlice got EURC");
+
+        // Also test multi-token TransferFrom mode!
+        vm.prank(alice);
+        usdc.approve(address(router), 20_000_000);
+        vm.prank(bob);
+        eurc.approve(address(router), 18_000_000);
+        StablecoinNettingRouter.MultiTokenNetLeg[] memory tfLegs =
+            new StablecoinNettingRouter.MultiTokenNetLeg[](2);
+        tfLegs[0] = StablecoinNettingRouter.MultiTokenNetLeg({
+            token: address(usdc),
+            payer: alice,
+            payee: bob,
+            amount: 20_000_000,
+            legContextDigest: keccak256("mt-tf-0")
+        });
+        tfLegs[1] = StablecoinNettingRouter.MultiTokenNetLeg({
+            token: address(eurc),
+            payer: bob,
+            payee: alice,
+            amount: 18_000_000,
+            legContextDigest: keccak256("mt-tf-1")
+        });
+        bytes32 cId = keccak256("mt-tf-c");
+        bytes32 pDig = keccak256("mt-tf-p");
+        bytes32 oRoot = keccak256("mt-tf-o");
+        StablecoinNettingRouter.RouterLegSignature[] memory sigs =
+            new StablecoinNettingRouter.RouterLegSignature[](2);
+        {
+            bytes32 d0 = router.routerLegAuthDigest(
+                cId,
+                pDig,
+                oRoot,
+                address(usdc),
+                StablecoinNettingRouter.NetLeg(alice, bob, 20_000_000, tfLegs[0].legContextDigest),
+                deadline
+            );
+            (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(ALICE_PK, d0);
+            sigs[0] = StablecoinNettingRouter.RouterLegSignature(v0, r0, s0);
+            bytes32 d1 = router.routerLegAuthDigest(
+                cId,
+                pDig,
+                oRoot,
+                address(eurc),
+                StablecoinNettingRouter.NetLeg(bob, alice, 18_000_000, tfLegs[1].legContextDigest),
+                deadline
+            );
+            (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(BOB_PK, d1);
+            sigs[1] = StablecoinNettingRouter.RouterLegSignature(v1, r1, s1);
+        }
+        router.executeMultiTokenNetCycleTransferFrom(cId, pDig, oRoot, deadline, tfLegs, sigs);
+        require(usdc.balanceOf(alice) == 980_000_000, "alice tf USDC");
+        require(eurc.balanceOf(alice) == 18_000_000, "alice tf EURC");
+    }
+
+    function test_feeOnTransferAndRebasingTokensRejectedAtomically() public {
+        FeeOnTransferStablecoin feeToken = new FeeOnTransferStablecoin(carol);
+        feeToken.mint(alice, 1_000_000);
+        uint64 deadline = uint64(block.timestamp + 600);
+
+        StablecoinNettingRouter.NetLeg[] memory legs = new StablecoinNettingRouter.NetLeg[](1);
+        legs[0] = StablecoinNettingRouter.NetLeg(alice, bob, 100_000, keccak256("fee-leg"));
+        StablecoinNettingRouter.Eip3009Auth[] memory auths = new StablecoinNettingRouter.Eip3009Auth[](1);
+        auths[0] = _signEip3009For(feeToken, ALICE_PK, alice, bob, 100_000, legs[0].legContextDigest, 0, deadline);
+
+        vm.expectRevert(StablecoinNettingRouter.ExactDeliveryMismatch.selector);
+        router.executeNetCycleEip3009(
+            keccak256("fee-c"), keccak256("fee-p"), keccak256("fee-o"), address(feeToken), deadline, legs, auths
+        );
+        require(feeToken.balanceOf(alice) == 1_000_000, "fee token rolled back");
+
+        RebasingDriftStablecoin rebaseToken = new RebasingDriftStablecoin();
+        rebaseToken.mint(alice, 1_000_000);
+        auths[0] = _signEip3009For(rebaseToken, ALICE_PK, alice, bob, 100_000, legs[0].legContextDigest, 0, deadline);
+        vm.expectRevert(StablecoinNettingRouter.ExactDeliveryMismatch.selector);
+        router.executeNetCycleEip3009(
+            keccak256("reb-c"), keccak256("reb-p"), keccak256("reb-o"), address(rebaseToken), deadline, legs, auths
+        );
+        require(rebaseToken.balanceOf(alice) == 1_000_000, "rebasing token rolled back");
+    }
+
+    function test_erc1271InvalidMagicAndRevertingWalletRejected() public {
+        BadErc1271Wallet badMagic = new BadErc1271Wallet(false);
+        BadErc1271Wallet reverting = new BadErc1271Wallet(true);
+        usdc.mint(address(badMagic), 500_000);
+        usdc.mint(address(reverting), 500_000);
+        uint64 deadline = uint64(block.timestamp + 600);
+
+        StablecoinNettingRouter.NetLeg[] memory legs = new StablecoinNettingRouter.NetLeg[](1);
+        StablecoinNettingRouter.Eip3009BytesAuth[] memory auths =
+            new StablecoinNettingRouter.Eip3009BytesAuth[](1);
+        auths[0] = StablecoinNettingRouter.Eip3009BytesAuth(0, deadline, hex"1234");
+
+        legs[0] = StablecoinNettingRouter.NetLeg(address(badMagic), carol, 100_000, keccak256("bad-1271-a"));
+        vm.expectRevert(bytes("invalid 1271 sig"));
+        router.executeNetCycleEip3009Bytes(
+            keccak256("1271-a"), keccak256("1271-pa"), keccak256("1271-oa"), address(usdc), deadline, legs, auths
+        );
+
+        legs[0] = StablecoinNettingRouter.NetLeg(address(reverting), carol, 100_000, keccak256("bad-1271-b"));
+        vm.expectRevert(bytes("1271 wallet rejected"));
+        router.executeNetCycleEip3009Bytes(
+            keccak256("1271-b"), keccak256("1271-pb"), keccak256("1271-ob"), address(usdc), deadline, legs, auths
+        );
+    }
+
+    function test_duplicateLegContextDigestReverts() public {
+        uint64 deadline = uint64(block.timestamp + 600);
+        vm.prank(alice);
+        usdc.approve(address(router), 200_000);
+
+        bytes32 dupCtx = keccak256("dup-ctx");
+        StablecoinNettingRouter.NetLeg[] memory legs = new StablecoinNettingRouter.NetLeg[](2);
+        legs[0] = StablecoinNettingRouter.NetLeg(alice, carol, 100_000, dupCtx);
+        legs[1] = StablecoinNettingRouter.NetLeg(alice, carol, 100_000, dupCtx);
+
+        bytes32 cId = keccak256("dup-c");
+        bytes32 pDig = keccak256("dup-p");
+        bytes32 oRoot = keccak256("dup-o");
+        bytes32 digest = router.routerLegAuthDigest(cId, pDig, oRoot, address(usdc), legs[0], deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ALICE_PK, digest);
+        StablecoinNettingRouter.RouterLegSignature[] memory sigs =
+            new StablecoinNettingRouter.RouterLegSignature[](2);
+        sigs[0] = StablecoinNettingRouter.RouterLegSignature(v, r, s);
+        sigs[1] = StablecoinNettingRouter.RouterLegSignature(v, r, s);
+
+        vm.expectRevert(StablecoinNettingRouter.DuplicateLegContext.selector);
+        router.executeNetCycleTransferFrom(cId, pDig, oRoot, address(usdc), deadline, legs, sigs);
+    }
+
+    function testFuzz_multiCycleConservationAndZeroTvl(uint96 a1, uint96 a2, uint96 dust) public {
+        uint256 amt1 = (uint256(a1) % 400_000_000) + 1;
+        uint256 amt2 = (uint256(a2) % 400_000_000) + 1;
+        uint256 initialDust = uint256(dust) % 1_000_000;
+        if (initialDust > 0) {
+            usdc.mint(address(router), initialDust);
+        }
+        uint256 totalBefore = usdc.balanceOf(alice) + usdc.balanceOf(bob) + usdc.balanceOf(carol);
+        uint64 deadline = uint64(block.timestamp + 600);
+
+        StablecoinNettingRouter.NetLeg[] memory legs = new StablecoinNettingRouter.NetLeg[](2);
+        legs[0] = StablecoinNettingRouter.NetLeg(alice, bob, amt1, keccak256(abi.encode("f0", amt1, amt2)));
+        legs[1] = StablecoinNettingRouter.NetLeg(bob, carol, amt2, keccak256(abi.encode("f1", amt1, amt2)));
+        StablecoinNettingRouter.Eip3009Auth[] memory auths = new StablecoinNettingRouter.Eip3009Auth[](2);
+        auths[0] = _signEip3009(ALICE_PK, legs[0], 0, deadline);
+        auths[1] = _signEip3009(BOB_PK, legs[1], 0, deadline);
+
+        router.executeNetCycleEip3009(
+            keccak256(abi.encode("fc", amt1, amt2)),
+            keccak256(abi.encode("fp", amt1, amt2)),
+            keccak256(abi.encode("fo", amt1, amt2)),
+            address(usdc),
+            deadline,
+            legs,
+            auths
+        );
+
+        uint256 totalAfter = usdc.balanceOf(alice) + usdc.balanceOf(bob) + usdc.balanceOf(carol);
+        require(totalAfter == totalBefore, "total supply conserved across cycle");
+        require(usdc.balanceOf(address(router)) == initialDust, "router balance strictly invariant");
+    }
+
+    function _signEip3009For(
+        TestEip3009Stablecoin token,
+        uint256 pk,
+        address payer,
+        address payee,
+        uint256 amount,
+        bytes32 nonce,
+        uint256 validAfter,
+        uint256 validBefore
+    ) internal view returns (StablecoinNettingRouter.Eip3009Auth memory) {
+        bytes32 digest = token.transferWithAuthorizationDigest(
+            payer,
+            payee,
+            amount,
+            validAfter,
+            validBefore,
+            nonce
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        return StablecoinNettingRouter.Eip3009Auth({
+            validAfter: validAfter,
+            validBefore: validBefore,
+            v: v,
+            r: r,
+            s: s
+        });
     }
 
     function _signEip3009(
