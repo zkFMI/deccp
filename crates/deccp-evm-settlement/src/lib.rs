@@ -3,6 +3,7 @@
 pub mod abi;
 pub mod coordinator;
 pub mod plan;
+pub mod pq_evm;
 pub mod rpc;
 pub mod spec;
 pub mod verifier;
@@ -28,6 +29,16 @@ pub use coordinator::{
 pub use plan::{
     StablecoinCycleOutcome, StablecoinNetLeg, StablecoinSettlementPlan,
     ZeroTransferOffsetSettlement,
+};
+pub use pq_evm::{
+    compute_action_digest, compute_relayer_commitment, compute_vault_commitment,
+    compute_vault_scoped_commitment, encode_authorize_digest_calldata,
+    encode_commit_authorization_calldata, encode_commit_cycle_batch_calldata,
+    encode_execute_pq_call_calldata,
+    encode_execute_pq_multi_token_net_cycle_eip3009_bytes_calldata,
+    encode_execute_pq_net_cycle_eip3009_bytes_calldata, relayer_scope, verify_wots_merkle,
+    PqLegRevealCalldata, PqWotsSignature, WotsMerkleKeyTree, MAX_TREE_HEIGHT, WOTS_CHAINS,
+    WOTS_CSUM_CHAINS, WOTS_MSG_CHAINS, WOTS_SIG_BYTES, WOTS_W_MINUS_1,
 };
 pub use rpc::{
     EvmBlockHeader, EvmLog, EvmRpcEndpoint, EvmTxReceipt, HttpJsonRpcClient, MultiRpcQuorumClient,
