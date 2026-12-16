@@ -4,6 +4,7 @@ pub mod abi;
 pub mod coordinator;
 pub mod plan;
 pub mod pq_evm;
+pub mod pq_signer;
 pub mod rpc;
 pub mod spec;
 pub mod verifier;
@@ -31,15 +32,18 @@ pub use plan::{
     ZeroTransferOffsetSettlement,
 };
 pub use pq_evm::{
-    compute_action_digest, compute_relayer_commitment, compute_vault_commitment,
-    compute_vault_scoped_commitment, encode_authorize_digest_calldata,
+    compute_action_digest, compute_erc20_action_digest, compute_mode3_cycle_leg_digest,
+    compute_relayer_commitment, compute_revoke_digest, compute_rotation_digest,
+    compute_vault_commitment, compute_vault_scoped_commitment, encode_authorize_digest_calldata,
     encode_commit_authorization_calldata, encode_commit_cycle_batch_calldata,
-    encode_execute_pq_call_calldata,
+    encode_execute_pq_call_calldata, encode_execute_pq_erc20_call_calldata,
     encode_execute_pq_multi_token_net_cycle_eip3009_bytes_calldata,
-    encode_execute_pq_net_cycle_eip3009_bytes_calldata, relayer_scope, verify_wots_merkle,
-    PqLegRevealCalldata, PqWotsSignature, WotsMerkleKeyTree, MAX_TREE_HEIGHT, WOTS_CHAINS,
-    WOTS_CSUM_CHAINS, WOTS_MSG_CHAINS, WOTS_SIG_BYTES, WOTS_W_MINUS_1,
+    encode_execute_pq_net_cycle_eip3009_bytes_calldata, encode_revoke_authorized_digest_calldata,
+    encode_rotate_merkle_root_calldata, predict_vault_address, relayer_scope, verify_wots_merkle,
+    PqLegRevealCalldata, PqWotsSignature, WotsMerkleKeyTree, MAX_PQ_NETTING_LEGS, MAX_TREE_HEIGHT,
+    WOTS_CHAINS, WOTS_CSUM_CHAINS, WOTS_MSG_CHAINS, WOTS_SIG_BYTES, WOTS_W_MINUS_1,
 };
+pub use pq_signer::{DurableWotsSigner, LeafLifecycleState};
 pub use rpc::{
     EvmBlockHeader, EvmLog, EvmRpcEndpoint, EvmTxReceipt, HttpJsonRpcClient, MultiRpcQuorumClient,
     RpcQuorumReport,

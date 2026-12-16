@@ -262,6 +262,7 @@ dependencies = [
  "thiserror",
  "tiny-keccak",
  "ureq",
+ "zeroize",
  "zkfmi-crypto",
 ]
 

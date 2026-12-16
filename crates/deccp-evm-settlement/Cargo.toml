@@ -16,6 +16,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tiny-keccak.workspace = true
 ureq.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 k256 = { version = "0.13.4", features = ["ecdsa"] }

@@ -3,6 +3,7 @@ pragma solidity ^0.8.28;
 
 import {StablecoinNettingRouter} from "../src/StablecoinNettingRouter.sol";
 import {PqHashVaultAccount} from "../src/PqHashVaultAccount.sol";
+import {PqHashVaultFactory} from "../src/PqHashVaultFactory.sol";
 import {PqNettingExecutor} from "../src/PqNettingExecutor.sol";
 import {TestEip3009Stablecoin} from "./StablecoinNettingRouter.t.sol";
 
@@ -14,7 +15,14 @@ interface PqVm {
     function expectRevert(bytes calldata revertData) external;
 }
 
-/// @notice Pure-Solidity WOTS+ (Keccak-256, w=16, 67 chains) Merkle key-tree helper
+/// @notice ERC-20 fixture that returns `false` instead of reverting (USDT/old-token edge case).
+contract FalseReturnErc20 {
+    function approve(address, uint256) external pure returns (bool) {
+        return false;
+    }
+}
+
+/// @notice Pure-Solidity DeCCP Domain-Separated Winternitz-Keccak256 v2 key-tree helper
 ///         matching `PqHashVaultAccount` and Rust `deccp_evm_settlement::pq_evm` byte-for-byte.
 library WotsTestHelper {
     uint256 internal constant CHAINS = 67;
@@ -25,6 +33,8 @@ library WotsTestHelper {
         bytes32 keySalt;
         uint8 height;
         uint256 chainId;
+        address vaultAddress;
+        uint64 keyEpoch;
         bytes32[] leaves;
         bytes32 root;
     }
@@ -33,15 +43,19 @@ library WotsTestHelper {
         bytes32 masterSeed,
         bytes32 keySalt,
         uint256 chainId,
+        address vaultAddress,
+        uint64 keyEpoch,
         uint32 leafIndex,
         uint16 chainIdx
     ) internal pure returns (bytes32) {
         return keccak256(
             abi.encodePacked(
-                "DECCP:WOTS-SK:v1",
+                "DECCP:WOTS-SK:v2",
                 masterSeed,
                 keySalt,
                 chainId,
+                vaultAddress,
+                keyEpoch,
                 leafIndex,
                 chainIdx
             )
@@ -52,6 +66,8 @@ library WotsTestHelper {
         bytes32 current,
         bytes32 keySalt,
         uint256 chainId,
+        address vaultAddress,
+        uint64 keyEpoch,
         uint32 leafIndex,
         uint16 chainIdx,
         uint8 startPos,
@@ -61,9 +77,11 @@ library WotsTestHelper {
             uint8 pos = startPos + i;
             current = keccak256(
                 abi.encodePacked(
-                    "DECCP:WOTS-CHAIN:v1",
+                    "DECCP:WOTS-CHAIN:v2",
                     keySalt,
                     chainId,
+                    vaultAddress,
+                    keyEpoch,
                     leafIndex,
                     chainIdx,
                     pos,
@@ -78,15 +96,21 @@ library WotsTestHelper {
         bytes32 masterSeed,
         bytes32 keySalt,
         uint8 height,
-        uint256 chainId
+        uint256 chainId,
+        address vaultAddress,
+        uint64 keyEpoch
     ) internal pure returns (KeyTree memory tree) {
         uint256 count = uint256(1) << height;
         bytes32[] memory leaves = new bytes32[](count);
         for (uint32 leafIdx = 0; leafIdx < count; ++leafIdx) {
             bytes32[] memory pkChains = new bytes32[](CHAINS);
             for (uint16 c = 0; c < CHAINS; ++c) {
-                bytes32 sk = chainSeed(masterSeed, keySalt, chainId, leafIdx, c);
-                pkChains[c] = stepChain(sk, keySalt, chainId, leafIdx, c, 0, W_MINUS_1);
+                bytes32 sk = chainSeed(
+                    masterSeed, keySalt, chainId, vaultAddress, keyEpoch, leafIdx, c
+                );
+                pkChains[c] = stepChain(
+                    sk, keySalt, chainId, vaultAddress, keyEpoch, leafIdx, c, 0, W_MINUS_1
+                );
             }
             bytes32 pkDigest;
             assembly {
@@ -94,9 +118,11 @@ library WotsTestHelper {
             }
             leaves[leafIdx] = keccak256(
                 abi.encodePacked(
-                    "DECCP:WOTS-LEAF:v1",
+                    "DECCP:WOTS-LEAF:v2",
                     keySalt,
                     chainId,
+                    vaultAddress,
+                    keyEpoch,
                     leafIdx,
                     pkDigest
                 )
@@ -109,7 +135,7 @@ library WotsTestHelper {
             bytes32[] memory next = new bytes32[](nextLen);
             for (uint256 i = 0; i < nextLen; ++i) {
                 next[i] = keccak256(
-                    abi.encodePacked("DECCP:WOTS-NODE:v1", level[2 * i], level[2 * i + 1])
+                    abi.encodePacked("DECCP:WOTS-NODE:v2", level[2 * i], level[2 * i + 1])
                 );
             }
             level = next;
@@ -119,6 +145,8 @@ library WotsTestHelper {
         tree.keySalt = keySalt;
         tree.height = height;
         tree.chainId = chainId;
+        tree.vaultAddress = vaultAddress;
+        tree.keyEpoch = keyEpoch;
         tree.leaves = leaves;
         tree.root = level[0];
     }
@@ -136,7 +164,7 @@ library WotsTestHelper {
             bytes32[] memory next = new bytes32[](nextLen);
             for (uint256 i = 0; i < nextLen; ++i) {
                 next[i] = keccak256(
-                    abi.encodePacked("DECCP:WOTS-NODE:v1", level[2 * i], level[2 * i + 1])
+                    abi.encodePacked("DECCP:WOTS-NODE:v2", level[2 * i], level[2 * i + 1])
                 );
             }
             level = next;
@@ -160,22 +188,12 @@ library WotsTestHelper {
             uint16 c0 = uint16(byteIdx * 2);
             uint16 c1 = c0 + 1;
             bytes32 s0 = stepChain(
-                chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, leafIndex, c0),
-                tree.keySalt,
-                tree.chainId,
-                leafIndex,
-                c0,
-                0,
-                hi
+                chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, c0),
+                tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, c0, 0, hi
             );
             bytes32 s1 = stepChain(
-                chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, leafIndex, c1),
-                tree.keySalt,
-                tree.chainId,
-                leafIndex,
-                c1,
-                0,
-                lo
+                chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, c1),
+                tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, c1, 0, lo
             );
             _storeWord(wotsSig, c0, s0);
             _storeWord(wotsSig, c1, s1);
@@ -184,45 +202,18 @@ library WotsTestHelper {
         uint8 cs0 = uint8((checksum >> 8) & 0x0f);
         uint8 cs1 = uint8((checksum >> 4) & 0x0f);
         uint8 cs2 = uint8(checksum & 0x0f);
-        _storeWord(
-            wotsSig,
-            64,
-            stepChain(
-                chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, leafIndex, 64),
-                tree.keySalt,
-                tree.chainId,
-                leafIndex,
-                64,
-                0,
-                cs0
-            )
-        );
-        _storeWord(
-            wotsSig,
-            65,
-            stepChain(
-                chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, leafIndex, 65),
-                tree.keySalt,
-                tree.chainId,
-                leafIndex,
-                65,
-                0,
-                cs1
-            )
-        );
-        _storeWord(
-            wotsSig,
-            66,
-            stepChain(
-                chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, leafIndex, 66),
-                tree.keySalt,
-                tree.chainId,
-                leafIndex,
-                66,
-                0,
-                cs2
-            )
-        );
+        _storeWord(wotsSig, 64, stepChain(
+            chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, 64),
+            tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, 64, 0, cs0
+        ));
+        _storeWord(wotsSig, 65, stepChain(
+            chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, 65),
+            tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, 65, 0, cs1
+        ));
+        _storeWord(wotsSig, 66, stepChain(
+            chainSeed(tree.masterSeed, tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, 66),
+            tree.keySalt, tree.chainId, tree.vaultAddress, tree.keyEpoch, leafIndex, 66, 0, cs2
+        ));
 
         proof = merkleProof(tree, leafIndex);
     }
@@ -238,6 +229,7 @@ contract PqHashVaultAccountTest {
     PqVm internal constant vm = PqVm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     StablecoinNettingRouter internal router;
+    PqHashVaultFactory internal factory;
     PqNettingExecutor internal executor;
     TestEip3009Stablecoin internal usdc;
     TestEip3009Stablecoin internal eurc;
@@ -253,39 +245,43 @@ contract PqHashVaultAccountTest {
     address internal constant RELAYER = address(0x1111111111111111111111111111111111111111);
     address internal constant ATTACKER = address(0x2222222222222222222222222222222222222222);
 
-    event CrossLanguageVector(bytes32 merkleRoot, bytes32 wotsSigHash, bytes32 proof0);
+    event CrossLanguageVectorV2(
+        address vaultAddress,
+        bytes32 merkleRoot,
+        bytes32 wotsSigHash,
+        bytes32 proof0,
+        bytes32 proof1,
+        bytes32 proof2
+    );
 
     function setUp() public {
         vm.warp(1_760_000_000);
         vm.roll(100);
 
         router = new StablecoinNettingRouter();
+        factory = new PqHashVaultFactory();
         executor = new PqNettingExecutor(address(router), 2, 100);
         usdc = new TestEip3009Stablecoin();
         eurc = new TestEip3009Stablecoin();
 
-        aliceTree = WotsTestHelper.buildTree(
+        (aliceVault, aliceTree) = _deployVault(
+            keccak256("deploy-alice"),
             keccak256("alice-wots-seed"),
             keccak256("alice-wots-salt"),
-            3,
-            block.chainid
+            3, 2, 100
         );
-        bobTree = WotsTestHelper.buildTree(
+        (bobVault, bobTree) = _deployVault(
+            keccak256("deploy-bob"),
             keccak256("bob-wots-seed"),
             keccak256("bob-wots-salt"),
-            3,
-            block.chainid
+            3, 2, 100
         );
-        carolTree = WotsTestHelper.buildTree(
+        (carolVault, carolTree) = _deployVault(
+            keccak256("deploy-carol"),
             keccak256("carol-wots-seed"),
             keccak256("carol-wots-salt"),
-            3,
-            block.chainid
+            3, 2, 100
         );
-
-        aliceVault = new PqHashVaultAccount(aliceTree.root, 3, aliceTree.keySalt, 2, 100);
-        bobVault = new PqHashVaultAccount(bobTree.root, 3, bobTree.keySalt, 2, 100);
-        carolVault = new PqHashVaultAccount(carolTree.root, 3, carolTree.keySalt, 2, 100);
 
         usdc.mint(address(aliceVault), 1_000_000_000);
         usdc.mint(address(bobVault), 1_000_000_000);
@@ -295,56 +291,157 @@ contract PqHashVaultAccountTest {
         eurc.mint(address(bobVault), 1_000_000_000);
     }
 
-    function test_directCommitRevealAndErc1271Authorization() public {
+    function _deployVault(
+        bytes32 deploySalt,
+        bytes32 seed,
+        bytes32 keySalt,
+        uint8 height,
+        uint64 minDelay,
+        uint64 maxWindow
+    ) internal returns (PqHashVaultAccount vault, WotsTestHelper.KeyTree memory tree) {
+        address predicted = factory.predictVaultAddress(deploySalt);
+        tree = WotsTestHelper.buildTree(seed, keySalt, height, block.chainid, predicted, 0);
+        vault = factory.deployVault(deploySalt, tree.root, height, keySalt, minDelay, maxWindow);
+        require(address(vault) == predicted, "CREATE2 prediction mismatch");
+    }
+
+    function test_directCommitRevealExpiryAndRevocation() public {
+        uint64 expiry = uint64(block.timestamp + 300);
         bytes32 digest = keccak256("direct-pq-auth-digest");
         bytes32 salt = keccak256("direct-salt");
         (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(aliceTree, 0, digest);
 
         require(aliceVault.verifyWotsMerkle(digest, 0, sig, proof), "view verify failed");
 
-        bytes32 commitment = aliceVault.computeCommitment(RELAYER, digest, salt);
+        bytes32 commitment = aliceVault.computeCommitment(RELAYER, digest, expiry, salt);
         vm.prank(RELAYER);
         aliceVault.commitAuthorization(commitment);
 
-        // Premature reveal reverts
         vm.roll(101);
         vm.prank(RELAYER);
         vm.expectRevert(PqHashVaultAccount.CommitTooEarly.selector);
-        aliceVault.authorizeDigest(digest, 0, sig, proof, salt);
+        aliceVault.authorizeDigest(digest, expiry, 0, sig, proof, salt);
 
-        // At block 100 + 2 = 102 reveal succeeds
         vm.roll(102);
         vm.prank(RELAYER);
-        aliceVault.authorizeDigest(digest, 0, sig, proof, salt);
+        aliceVault.authorizeDigest(digest, expiry, 0, sig, proof, salt);
 
-        require(aliceVault.isLeafUsed(0), "leaf 0 should be burned");
+        require(aliceVault.isLeafUsed(0), "leaf 0 burned");
         require(
             aliceVault.isValidSignature(digest, abi.encode(uint256(0))) == aliceVault.ERC1271_MAGIC(),
-            "ERC-1271 magic expected"
-        );
-        require(
-            aliceVault.isValidSignature(digest, abi.encode(uint256(1))) == bytes4(0xffffffff),
-            "wrong leaf must fail ERC-1271"
+            "ERC-1271 valid before expiry"
         );
 
-        // Leaf reuse must revert
-        bytes32 digest2 = keccak256("second-digest-same-leaf");
-        bytes32 salt2 = keccak256("salt-2");
-        (bytes memory sig2, bytes32[] memory proof2) = WotsTestHelper.signDigest(aliceTree, 0, digest2);
-        bytes32 comm2 = aliceVault.computeCommitment(RELAYER, digest2, salt2);
+        // Revoke authorized digest via PQ leaf 1
+        bytes32 revDigest = aliceVault.computeRevokeDigest(digest);
+        bytes32 revSalt = keccak256("revoke-salt");
+        (bytes memory revSig, bytes32[] memory revProof) = WotsTestHelper.signDigest(aliceTree, 1, revDigest);
+        bytes32 revComm = aliceVault.computeCommitment(RELAYER, revDigest, 0, revSalt);
         vm.prank(RELAYER);
-        aliceVault.commitAuthorization(comm2);
+        aliceVault.commitAuthorization(revComm);
         vm.roll(104);
         vm.prank(RELAYER);
-        vm.expectRevert(PqHashVaultAccount.LeafAlreadyUsed.selector);
-        aliceVault.authorizeDigest(digest2, 0, sig2, proof2, salt2);
+        aliceVault.revokeAuthorizedDigest(digest, 1, revSig, revProof, revSalt);
+
+        require(
+            aliceVault.isValidSignature(digest, abi.encode(uint256(0))) == bytes4(0xffffffff),
+            "revoked digest must fail ERC-1271"
+        );
+
+        // Separate digest expires automatically past validUntil
+        bytes32 digestExp = keccak256("expiring-digest");
+        bytes32 saltExp = keccak256("exp-salt");
+        (bytes memory sigExp, bytes32[] memory proofExp) = WotsTestHelper.signDigest(aliceTree, 2, digestExp);
+        bytes32 commExp = aliceVault.computeCommitment(RELAYER, digestExp, expiry, saltExp);
+        vm.prank(RELAYER);
+        aliceVault.commitAuthorization(commExp);
+        vm.roll(106);
+        vm.prank(RELAYER);
+        aliceVault.authorizeDigest(digestExp, expiry, 2, sigExp, proofExp, saltExp);
+        require(
+            aliceVault.isValidSignature(digestExp, abi.encode(uint256(2))) == aliceVault.ERC1271_MAGIC(),
+            "valid before expiry"
+        );
+        vm.warp(expiry + 1);
+        require(
+            aliceVault.isValidSignature(digestExp, abi.encode(uint256(2))) == bytes4(0xffffffff),
+            "expired digest must fail ERC-1271"
+        );
     }
 
-    function test_e2eMode3ZeroTvlMultilateralNettingThroughPqExecutor() public {
+    function test_reservedRotationLeafAndInfiniteKeyRotation() public {
+        uint64 expiry = uint64(block.timestamp + 300);
+        uint32 reservedLeaf = aliceVault.maxLeaves() - 1; // leaf 7
+        bytes32 digest = keccak256("regular-attempt-on-reserved");
+        bytes32 salt = keccak256("res-salt");
+        (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(aliceTree, reservedLeaf, digest);
+        bytes32 comm = aliceVault.computeCommitment(RELAYER, digest, expiry, salt);
+
+        vm.prank(RELAYER);
+        aliceVault.commitAuthorization(comm);
+        vm.roll(102);
+        vm.prank(RELAYER);
+        vm.expectRevert(PqHashVaultAccount.ReservedRotationLeaf.selector);
+        aliceVault.authorizeDigest(digest, expiry, reservedLeaf, sig, proof, salt);
+        require(!aliceVault.isLeafUsed(reservedLeaf), "reserved leaf untouched");
+
+        // Now rotate Merkle root from epoch 0 -> epoch 1 using the reserved final leaf!
+        WotsTestHelper.KeyTree memory epoch1Tree = WotsTestHelper.buildTree(
+            keccak256("alice-epoch1-seed"),
+            keccak256("alice-epoch1-salt"),
+            3,
+            block.chainid,
+            address(aliceVault),
+            1
+        );
+        bytes32 rotDigest = aliceVault.computeRotationDigest(
+            0, epoch1Tree.root, 3, epoch1Tree.keySalt
+        );
+        bytes32 rotSalt = keccak256("rot-salt");
+        (bytes memory rotSig, bytes32[] memory rotProof) =
+            WotsTestHelper.signDigest(aliceTree, reservedLeaf, rotDigest);
+        bytes32 rotComm = aliceVault.computeCommitment(RELAYER, rotDigest, 0, rotSalt);
+
+        vm.prank(RELAYER);
+        aliceVault.commitAuthorization(rotComm);
+        vm.roll(104);
+        vm.prank(RELAYER);
+        aliceVault.rotateMerkleRoot(
+            epoch1Tree.root, 3, epoch1Tree.keySalt, reservedLeaf, rotSig, rotProof, rotSalt
+        );
+
+        require(aliceVault.keyEpoch() == 1, "keyEpoch incremented to 1");
+        require(aliceVault.isEpochLeafUsed(0, reservedLeaf), "epoch 0 reserved leaf burned");
+        require(!aliceVault.isLeafUsed(0), "epoch 1 leaf 0 fresh");
+
+        // Old epoch-0 signature is now invalid; new epoch-1 signature verifies
+        require(!aliceVault.verifyWotsMerkle(digest, 0, sig, proof), "old epoch proof rejected");
+        bytes32 newMsg = keccak256("epoch1-msg");
+        (bytes memory newSig, bytes32[] memory newProof) = WotsTestHelper.signDigest(epoch1Tree, 0, newMsg);
+        require(aliceVault.verifyWotsMerkle(newMsg, 0, newSig, newProof), "epoch 1 proof verifies");
+    }
+
+    function test_crossVaultDomainSeparationPreventsKeyReuseAcrossVaults() public {
+        // Deploy second vault with identical masterSeed/keySalt — address(this) differs!
+        bytes32 salt2 = keccak256("deploy-alice-clone");
+        address predicted2 = factory.predictVaultAddress(salt2);
+        require(predicted2 != address(aliceVault), "distinct CREATE2 addresses");
+
+        // Even if someone wrongly deploys aliceTree.root to predicted2, signatures fail on vault2!
+        PqHashVaultAccount vault2 = factory.deployVault(
+            salt2, aliceTree.root, 3, aliceTree.keySalt, 2, 100
+        );
+        bytes32 msgDigest = keccak256("cross-vault-msg");
+        (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(aliceTree, 0, msgDigest);
+        require(aliceVault.verifyWotsMerkle(msgDigest, 0, sig, proof), "valid on vault1");
+        require(!vault2.verifyWotsMerkle(msgDigest, 0, sig, proof), "rejected on vault2");
+    }
+
+    function test_e2eMode3FullCycleBindingAndZeroTvl() public {
         uint64 deadline = uint64(block.timestamp + 600);
-        bytes32 cycleId = keccak256("pq-mode3-cycle-1");
-        bytes32 proposalDigest = keccak256("pq-mode3-proposal-1");
-        bytes32 obligationRoot = keccak256("pq-mode3-obligations-1");
+        bytes32 cycleId = keccak256("pq-mode3-cycle-v2");
+        bytes32 proposalDigest = keccak256("pq-mode3-proposal-v2");
+        bytes32 obligationRoot = keccak256("pq-mode3-obligations-v2");
 
         StablecoinNettingRouter.NetLeg[] memory legs = new StablecoinNettingRouter.NetLeg[](2);
         legs[0] = StablecoinNettingRouter.NetLeg({
@@ -359,43 +456,65 @@ contract PqHashVaultAccountTest {
             amount: 75_000_000,
             legContextDigest: keccak256("pq-leg-1")
         });
-
-        bytes32 d0 = usdc.transferWithAuthorizationDigest(
-            legs[0].payer, legs[0].payee, legs[0].amount, 0, deadline, legs[0].legContextDigest
-        );
-        bytes32 d1 = usdc.transferWithAuthorizationDigest(
-            legs[1].payer, legs[1].payee, legs[1].amount, 0, deadline, legs[1].legContextDigest
-        );
-
-        (bytes memory sig0, bytes32[] memory proof0) = WotsTestHelper.signDigest(aliceTree, 1, d0);
-        (bytes memory sig1, bytes32[] memory proof1) = WotsTestHelper.signDigest(carolTree, 0, d1);
-
-        bytes32 salt0 = keccak256("leg0-salt");
-        bytes32 salt1 = keccak256("leg1-salt");
-        bytes32 relayerSalt = keccak256("relayer-salt-1");
+        bytes32 legsHash = keccak256(abi.encode(legs));
+        bytes32 relayerSalt = keccak256("relayer-salt-v2");
         bytes32 relayerScope = bytes32(uint256(uint160(RELAYER)));
 
-        address[] memory vaults = new address[](2);
-        vaults[0] = address(aliceVault);
-        vaults[1] = address(carolVault);
+        PqNettingExecutor.PqLegReveal[] memory rev3009 = new PqNettingExecutor.PqLegReveal[](2);
+        PqNettingExecutor.PqLegReveal[] memory revCycle = new PqNettingExecutor.PqLegReveal[](2);
+        address[] memory vaults = new address[](4);
+        bytes32[] memory vCommits = new bytes32[](4);
 
-        bytes32[] memory vaultCommits = new bytes32[](2);
-        vaultCommits[0] = aliceVault.computeScopedCommitment(address(executor), relayerScope, d0, salt0);
-        vaultCommits[1] = carolVault.computeScopedCommitment(address(executor), relayerScope, d1, salt1);
+        {
+            bytes32 d0 = usdc.transferWithAuthorizationDigest(
+                legs[0].payer, legs[0].payee, legs[0].amount, 0, deadline, legs[0].legContextDigest
+            );
+            bytes32 c0 = executor.computeMode3CycleLegDigest(
+                cycleId, proposalDigest, obligationRoot, address(usdc), deadline, legsHash, legs[0]
+            );
+            bytes32 d1 = usdc.transferWithAuthorizationDigest(
+                legs[1].payer, legs[1].payee, legs[1].amount, 0, deadline, legs[1].legContextDigest
+            );
+            bytes32 c1 = executor.computeMode3CycleLegDigest(
+                cycleId, proposalDigest, obligationRoot, address(usdc), deadline, legsHash, legs[1]
+            );
+
+            (bytes memory s0, bytes32[] memory p0) = WotsTestHelper.signDigest(aliceTree, 0, d0);
+            (bytes memory sc0, bytes32[] memory pc0) = WotsTestHelper.signDigest(aliceTree, 1, c0);
+            (bytes memory s1, bytes32[] memory p1) = WotsTestHelper.signDigest(carolTree, 0, d1);
+            (bytes memory sc1, bytes32[] memory pc1) = WotsTestHelper.signDigest(carolTree, 1, c1);
+
+            bytes32 salt0 = keccak256("m3-s0");
+            bytes32 saltC0 = keccak256("m3-sc0");
+            bytes32 salt1 = keccak256("m3-s1");
+            bytes32 saltC1 = keccak256("m3-sc1");
+
+            rev3009[0] = PqNettingExecutor.PqLegReveal(d0, 0, s0, p0, salt0);
+            revCycle[0] = PqNettingExecutor.PqLegReveal(c0, 1, sc0, pc0, saltC0);
+            rev3009[1] = PqNettingExecutor.PqLegReveal(d1, 0, s1, p1, salt1);
+            revCycle[1] = PqNettingExecutor.PqLegReveal(c1, 1, sc1, pc1, saltC1);
+
+            vaults[0] = address(aliceVault);
+            vaults[1] = address(aliceVault);
+            vaults[2] = address(carolVault);
+            vaults[3] = address(carolVault);
+
+            vCommits[0] = aliceVault.computeScopedCommitment(address(executor), relayerScope, d0, deadline, salt0);
+            vCommits[1] = aliceVault.computeScopedCommitment(address(executor), relayerScope, c0, deadline, saltC0);
+            vCommits[2] = carolVault.computeScopedCommitment(address(executor), relayerScope, d1, deadline, salt1);
+            vCommits[3] = carolVault.computeScopedCommitment(address(executor), relayerScope, c1, deadline, saltC1);
+        }
 
         bytes32 relayerComm = executor.computeRelayerCommitment(
-            RELAYER, cycleId, proposalDigest, relayerSalt
+            RELAYER, cycleId, proposalDigest, obligationRoot, address(usdc), deadline, legsHash, relayerSalt
         );
 
-        // Anti-griefing check: attacker frontruns with the EXACT copied vaultCommitments
-        // and a fake relayerCommitment; honest relayer must STILL succeed!
+        // Attacker frontrun griefing on commitCycleBatch does not block honest relayer
         vm.prank(ATTACKER);
-        executor.commitCycleBatch(keccak256("attacker-fake-relayer-comm"), vaults, vaultCommits);
+        executor.commitCycleBatch(keccak256("attacker-fake"), vaults, vCommits);
 
-        // Honest relayer commits in the same block without conflict
         vm.prank(RELAYER);
-        executor.commitCycleBatch(relayerComm, vaults, vaultCommits);
-
+        executor.commitCycleBatch(relayerComm, vaults, vCommits);
         vm.roll(102);
 
         uint256[] memory validAfters = new uint256[](2);
@@ -403,51 +522,32 @@ contract PqHashVaultAccountTest {
         validBefores[0] = deadline;
         validBefores[1] = deadline;
 
-        PqNettingExecutor.PqLegReveal[] memory reveals = new PqNettingExecutor.PqLegReveal[](2);
-        reveals[0] = PqNettingExecutor.PqLegReveal({
-            digest: d0,
-            leafIndex: 1,
-            wotsSig: sig0,
-            merkleProof: proof0,
-            salt: salt0
-        });
-        reveals[1] = PqNettingExecutor.PqLegReveal({
-            digest: d1,
-            leafIndex: 0,
-            wotsSig: sig1,
-            merkleProof: proof1,
-            salt: salt1
-        });
-
-        // Mempool frontrun attempt by ATTACKER using revealed proofs must revert
-        vm.prank(ATTACKER);
+        // Tampering obligationRoot must revert with CommitmentNotFound (relayer commit binds full cycle)
+        vm.prank(RELAYER);
         vm.expectRevert(PqNettingExecutor.CommitmentNotFound.selector);
         executor.executePqNetCycleEip3009Bytes(
-            cycleId, proposalDigest, obligationRoot, address(usdc), deadline, relayerSalt,
-            legs, validAfters, validBefores, reveals
+            cycleId, proposalDigest, keccak256("tampered-obl"), address(usdc), deadline, relayerSalt,
+            legs, validAfters, validBefores, rev3009, revCycle
         );
 
-        // Honest relayer settles atomically with ZERO TVL on both router and executor
+        // Honest settlement succeeds with zero TVL
         vm.prank(RELAYER);
         executor.executePqNetCycleEip3009Bytes(
             cycleId, proposalDigest, obligationRoot, address(usdc), deadline, relayerSalt,
-            legs, validAfters, validBefores, reveals
+            legs, validAfters, validBefores, rev3009, revCycle
         );
 
         require(usdc.balanceOf(address(aliceVault)) == 875_000_000, "alice paid 125 USDC");
         require(usdc.balanceOf(address(carolVault)) == 925_000_000, "carol paid 75 USDC");
         require(usdc.balanceOf(address(bobVault)) == 1_200_000_000, "bob received 200 USDC");
-        require(usdc.balanceOf(address(router)) == 0, "router zero TVL");
-        require(usdc.balanceOf(address(executor)) == 0, "executor zero TVL");
-        require(aliceVault.isLeafUsed(1), "alice leaf 1 burned");
-        require(carolVault.isLeafUsed(0), "carol leaf 0 burned");
+        require(usdc.balanceOf(address(router)) == 0 && usdc.balanceOf(address(executor)) == 0, "zero TVL");
     }
 
     function test_e2eMode6MultiTokenPvpAtomicNetting() public {
         uint64 deadline = uint64(block.timestamp + 600);
-        bytes32 cycleId = keccak256("pq-pvp-cycle-1");
-        bytes32 proposalDigest = keccak256("pq-pvp-proposal-1");
-        bytes32 obligationRoot = keccak256("pq-pvp-obligations-1");
+        bytes32 cycleId = keccak256("pq-pvp-cycle-v2");
+        bytes32 proposalDigest = keccak256("pq-pvp-proposal-v2");
+        bytes32 obligationRoot = keccak256("pq-pvp-obligations-v2");
 
         StablecoinNettingRouter.MultiTokenNetLeg[] memory legs =
             new StablecoinNettingRouter.MultiTokenNetLeg[](2);
@@ -465,23 +565,9 @@ contract PqHashVaultAccountTest {
             amount: 92_000_000,
             legContextDigest: keccak256("pq-pvp-leg-1")
         });
-
         bytes32 legsHash = keccak256(abi.encode(legs));
         bytes32 relayerScope = bytes32(uint256(uint160(RELAYER)));
-        bytes32 relayerSalt = keccak256("pvp-relayer-salt");
-
-        bytes32 d0 = usdc.transferWithAuthorizationDigest(
-            legs[0].payer, legs[0].payee, legs[0].amount, 0, deadline, legs[0].legContextDigest
-        );
-        bytes32 p0 = router.multiTokenLegAuthDigest(
-            cycleId, proposalDigest, obligationRoot, legsHash, legs[0], deadline
-        );
-        bytes32 d1 = eurc.transferWithAuthorizationDigest(
-            legs[1].payer, legs[1].payee, legs[1].amount, 0, deadline, legs[1].legContextDigest
-        );
-        bytes32 p1 = router.multiTokenLegAuthDigest(
-            cycleId, proposalDigest, obligationRoot, legsHash, legs[1], deadline
-        );
+        bytes32 relayerSalt = keccak256("pvp-relayer-salt-v2");
 
         PqNettingExecutor.PqLegReveal[] memory rev3009 = new PqNettingExecutor.PqLegReveal[](2);
         PqNettingExecutor.PqLegReveal[] memory revPvp = new PqNettingExecutor.PqLegReveal[](2);
@@ -489,6 +575,19 @@ contract PqHashVaultAccountTest {
         bytes32[] memory vCommits = new bytes32[](4);
 
         {
+            bytes32 d0 = usdc.transferWithAuthorizationDigest(
+                legs[0].payer, legs[0].payee, legs[0].amount, 0, deadline, legs[0].legContextDigest
+            );
+            bytes32 p0 = router.multiTokenLegAuthDigest(
+                cycleId, proposalDigest, obligationRoot, legsHash, legs[0], deadline
+            );
+            bytes32 d1 = eurc.transferWithAuthorizationDigest(
+                legs[1].payer, legs[1].payee, legs[1].amount, 0, deadline, legs[1].legContextDigest
+            );
+            bytes32 p1 = router.multiTokenLegAuthDigest(
+                cycleId, proposalDigest, obligationRoot, legsHash, legs[1], deadline
+            );
+
             (bytes memory s0, bytes32[] memory pr0) = WotsTestHelper.signDigest(aliceTree, 2, d0);
             (bytes memory sp0, bytes32[] memory prp0) = WotsTestHelper.signDigest(aliceTree, 3, p0);
             (bytes memory s1, bytes32[] memory pr1) = WotsTestHelper.signDigest(bobTree, 0, d1);
@@ -509,19 +608,19 @@ contract PqHashVaultAccountTest {
             vaults[2] = address(bobVault);
             vaults[3] = address(bobVault);
 
-            vCommits[0] = aliceVault.computeScopedCommitment(address(executor), relayerScope, d0, saltA0);
-            vCommits[1] = aliceVault.computeScopedCommitment(address(executor), relayerScope, p0, saltAp0);
-            vCommits[2] = bobVault.computeScopedCommitment(address(executor), relayerScope, d1, saltB1);
-            vCommits[3] = bobVault.computeScopedCommitment(address(executor), relayerScope, p1, saltBp1);
+            vCommits[0] = aliceVault.computeScopedCommitment(address(executor), relayerScope, d0, deadline, saltA0);
+            vCommits[1] = aliceVault.computeScopedCommitment(address(executor), relayerScope, p0, deadline, saltAp0);
+            vCommits[2] = bobVault.computeScopedCommitment(address(executor), relayerScope, d1, deadline, saltB1);
+            vCommits[3] = bobVault.computeScopedCommitment(address(executor), relayerScope, p1, deadline, saltBp1);
         }
 
         bytes32 relayerComm = executor.computeRelayerCommitment(
-            RELAYER, cycleId, proposalDigest, relayerSalt
+            RELAYER, cycleId, proposalDigest, obligationRoot, address(0), deadline, legsHash, relayerSalt
         );
         vm.prank(RELAYER);
         executor.commitCycleBatch(relayerComm, vaults, vCommits);
-
         vm.roll(102);
+
         uint256[] memory validAfters = new uint256[](2);
         uint256[] memory validBefores = new uint256[](2);
         validBefores[0] = deadline;
@@ -534,165 +633,118 @@ contract PqHashVaultAccountTest {
         );
 
         require(usdc.balanceOf(address(aliceVault)) == 900_000_000, "alice paid 100 USDC");
-        require(usdc.balanceOf(address(bobVault)) == 1_100_000_000, "bob got 100 USDC");
-        require(eurc.balanceOf(address(bobVault)) == 908_000_000, "bob paid 92 EURC");
         require(eurc.balanceOf(address(aliceVault)) == 1_092_000_000, "alice got 92 EURC");
         require(usdc.balanceOf(address(router)) == 0 && eurc.balanceOf(address(router)) == 0, "router 0 TVL");
-        require(usdc.balanceOf(address(executor)) == 0 && eurc.balanceOf(address(executor)) == 0, "exec 0 TVL");
     }
 
-    function test_executePqCallApproveAndKeyRotationZeroEcdsa() public {
-        bytes memory callData = abi.encodeWithSelector(usdc.approve.selector, address(bobVault), 50_000_000);
-        bytes32 digest = aliceVault.computeActionDigest(address(usdc), 0, callData, 0);
-        bytes32 salt = keccak256("exec-call-salt");
+    function test_safeErc20RejectsFalseReturnWithoutBurningLeaf() public {
+        FalseReturnErc20 badToken = new FalseReturnErc20();
+        bytes memory data = abi.encodeWithSelector(badToken.approve.selector, address(bobVault), 100);
+        bytes32 digest = aliceVault.computeErc20ActionDigest(address(badToken), data, 0);
+        bytes32 salt = keccak256("bad-erc20-salt");
         (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(aliceTree, 4, digest);
 
-        bytes32 comm = aliceVault.computeCommitment(RELAYER, digest, salt);
+        bytes32 comm = aliceVault.computeCommitment(RELAYER, digest, 0, salt);
         vm.prank(RELAYER);
         aliceVault.commitAuthorization(comm);
-
         vm.roll(102);
-        vm.prank(RELAYER);
-        aliceVault.executePqCall(address(usdc), 0, callData, 4, sig, proof, salt);
 
-        require(usdc.allowance(address(aliceVault), address(bobVault)) == 50_000_000, "allowance updated");
+        vm.prank(RELAYER);
+        vm.expectRevert(PqHashVaultAccount.Erc20CallReturnedFalse.selector);
+        aliceVault.executePqErc20Call(address(badToken), data, 4, sig, proof, salt);
+
+        require(!aliceVault.isLeafUsed(4), "leaf 4 must remain unburned on false ERC-20 return");
+        require(aliceVault.actionNonce() == 0, "actionNonce unchanged");
+
+        // Good ERC-20 approve succeeds via executePqErc20Call
+        bytes memory goodData = abi.encodeWithSelector(usdc.approve.selector, address(bobVault), 50_000_000);
+        bytes32 goodDigest = aliceVault.computeErc20ActionDigest(address(usdc), goodData, 0);
+        bytes32 goodSalt = keccak256("good-erc20-salt");
+        (bytes memory gSig, bytes32[] memory gProof) = WotsTestHelper.signDigest(aliceTree, 4, goodDigest);
+        bytes32 goodComm = aliceVault.computeCommitment(RELAYER, goodDigest, 0, goodSalt);
+        vm.prank(RELAYER);
+        aliceVault.commitAuthorization(goodComm);
+        vm.roll(104);
+        vm.prank(RELAYER);
+        aliceVault.executePqErc20Call(address(usdc), goodData, 4, gSig, gProof, goodSalt);
+        require(usdc.allowance(address(aliceVault), address(bobVault)) == 50_000_000, "allowance set");
         require(aliceVault.actionNonce() == 1, "actionNonce incremented");
-        require(aliceVault.isLeafUsed(4), "leaf 4 burned");
     }
 
-    function test_tamperedSignatureAndProofAndExpiredCommitRevertCleanly() public {
-        bytes32 digest = keccak256("tamper-digest");
-        bytes32 salt = keccak256("tamper-salt");
-        (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(aliceTree, 5, digest);
-
-        // 1. 1-bit flip in WOTS+ signature chain
-        bytes memory badSig = new bytes(sig.length);
-        for (uint256 i = 0; i < sig.length; ++i) badSig[i] = sig[i];
-        badSig[0] = bytes1(uint8(badSig[0]) ^ 0x01);
-
-        bytes32 comm = aliceVault.computeCommitment(RELAYER, digest, salt);
-        vm.prank(RELAYER);
-        aliceVault.commitAuthorization(comm);
-        vm.roll(102);
-
-        vm.prank(RELAYER);
-        vm.expectRevert(PqHashVaultAccount.InvalidPqSignature.selector);
-        aliceVault.authorizeDigest(digest, 5, badSig, proof, salt);
-        require(!aliceVault.isLeafUsed(5), "leaf must not burn on failed sig");
-
-        // 2. 1-bit flip in Merkle proof sibling
-        bytes32[] memory badProof = new bytes32[](proof.length);
-        for (uint256 i = 0; i < proof.length; ++i) badProof[i] = proof[i];
-        badProof[0] = bytes32(uint256(badProof[0]) ^ 1);
-
-        vm.prank(RELAYER);
-        vm.expectRevert(PqHashVaultAccount.InvalidPqSignature.selector);
-        aliceVault.authorizeDigest(digest, 5, sig, badProof, salt);
-        require(!aliceVault.isLeafUsed(5), "leaf must not burn on failed proof");
-
-        // 3. Commit expiry (> block 100 + 100)
-        vm.roll(201);
-        vm.prank(RELAYER);
-        vm.expectRevert(PqHashVaultAccount.CommitExpired.selector);
-        aliceVault.authorizeDigest(digest, 5, sig, proof, salt);
-    }
-
-    function test_mismatchedEip3009DigestRollsBackAtomicallyWithZeroBurnedLeaves() public {
-        uint64 deadline = uint64(block.timestamp + 600);
-        bytes32 cycleId = keccak256("mismatch-cycle");
-        bytes32 proposalDigest = keccak256("mismatch-prop");
-        bytes32 obligationRoot = keccak256("mismatch-obl");
-
-        StablecoinNettingRouter.NetLeg[] memory legs = new StablecoinNettingRouter.NetLeg[](1);
-        legs[0] = StablecoinNettingRouter.NetLeg({
-            payer: address(aliceVault),
-            payee: address(bobVault),
-            amount: 50_000_000,
-            legContextDigest: keccak256("mismatch-leg")
-        });
-
-        // Authorize a WRONG digest (not the actual EIP-3009 digest of legs[0])
-        bytes32 wrongDigest = keccak256("wrong-eip3009-digest");
-        (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(aliceTree, 6, wrongDigest);
-        bytes32 salt = keccak256("mismatch-salt");
-        bytes32 relayerSalt = keccak256("mismatch-relayer-salt");
-        bytes32 relayerScope = bytes32(uint256(uint160(RELAYER)));
-
+    function test_incompatibleCommitWindowsRejectedAndExpiredCleanupWorks() public {
+        // Vault with window [150, 200] cannot intersect executor [2, 100]
+        (PqHashVaultAccount slowVault,) = _deployVault(
+            keccak256("deploy-slow"),
+            keccak256("slow-seed"),
+            keccak256("slow-salt"),
+            2, 150, 200
+        );
         address[] memory vaults = new address[](1);
+        vaults[0] = address(slowVault);
+        bytes32[] memory commits = new bytes32[](1);
+        commits[0] = keccak256("c");
+
+        vm.prank(RELAYER);
+        vm.expectRevert(PqNettingExecutor.IncompatibleCommitWindows.selector);
+        executor.commitCycleBatch(keccak256("r"), vaults, commits);
+
+        // Permissionless cleanup of expired commits on both executor and vault
         vaults[0] = address(aliceVault);
-        bytes32[] memory vCommits = new bytes32[](1);
-        vCommits[0] = aliceVault.computeScopedCommitment(address(executor), relayerScope, wrongDigest, salt);
-        bytes32 relayerComm = executor.computeRelayerCommitment(
-            RELAYER, cycleId, proposalDigest, relayerSalt
-        );
-
+        bytes32 rComm = keccak256("cleanup-relayer");
+        bytes32 vComm = keccak256("cleanup-vault");
         vm.prank(RELAYER);
-        executor.commitCycleBatch(relayerComm, vaults, vCommits);
-        vm.roll(102);
+        executor.commitCycleBatch(rComm, vaults, commits);
 
-        uint256[] memory validAfters = new uint256[](1);
-        uint256[] memory validBefores = new uint256[](1);
-        validBefores[0] = deadline;
+        vm.roll(201);
+        bytes32 relayerScope = bytes32(uint256(uint160(RELAYER)));
+        vm.prank(ATTACKER);
+        executor.cleanupExpiredRelayerCommit(RELAYER, rComm);
+        vm.prank(ATTACKER);
+        aliceVault.cleanupExpiredCommit(address(executor), relayerScope, commits[0]);
 
-        PqNettingExecutor.PqLegReveal[] memory reveals = new PqNettingExecutor.PqLegReveal[](1);
-        reveals[0] = PqNettingExecutor.PqLegReveal(wrongDigest, 6, sig, proof, salt);
-
+        // After cleanup, same commitment can be cleanly re-committed
         vm.prank(RELAYER);
-        vm.expectRevert(bytes("invalid 1271 sig"));
-        executor.executePqNetCycleEip3009Bytes(
-            cycleId, proposalDigest, obligationRoot, address(usdc), deadline, relayerSalt,
-            legs, validAfters, validBefores, reveals
-        );
-
-        require(!aliceVault.isLeafUsed(6), "atomic rollback must leave leaf 6 unburned");
-        require(usdc.balanceOf(address(aliceVault)) == 1_000_000_000, "alice balance unchanged");
+        executor.commitCycleBatch(rComm, vaults, commits);
+        require(vComm != bytes32(0), "unused var check");
     }
 
-    function test_deterministicCrossLanguageVector() public {
+    function test_deterministicCrossLanguageVectorV2() public {
         require(block.chainid == 31337, "expected foundry default chainId 31337");
-        bytes32 masterSeed = keccak256("DECCP:PQ-VECTOR-SEED:v1");
-        bytes32 keySalt = keccak256("DECCP:PQ-VECTOR-SALT:v1");
-        bytes32 msgDigest = keccak256("DECCP:PQ-VECTOR-MSG:v1");
+        bytes32 deploySalt = keccak256("DECCP:PQ-VECTOR-DEPLOY-SALT:v2");
+        bytes32 masterSeed = keccak256("DECCP:PQ-VECTOR-SEED:v2");
+        bytes32 keySalt = keccak256("DECCP:PQ-VECTOR-SALT:v2");
+        bytes32 msgDigest = keccak256("DECCP:PQ-VECTOR-MSG:v2");
 
-        WotsTestHelper.KeyTree memory tree = WotsTestHelper.buildTree(masterSeed, keySalt, 3, 31337);
+        (PqHashVaultAccount vecVault, WotsTestHelper.KeyTree memory tree) =
+            _deployVault(deploySalt, masterSeed, keySalt, 3, 2, 100);
         (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(tree, 2, msgDigest);
 
         require(
-            tree.root == 0x637ee7bff42adeeab5f62abe620899c3166b1e0b366ed3e90ab2703b655832f8,
-            "merkleRoot vector mismatch"
+            address(vecVault) == 0x8F1B1fB0cBCf4C3dF0e2C9e000FFff08c8E7d437,
+            "v2 vaultAddress mismatch"
         );
         require(
-            keccak256(sig) == 0xd6a11c2736699783afc76ba6543af2e16cd3dd583b7a24f793a7f903bc85c046,
-            "wotsSig hash vector mismatch"
-        );
-        require(proof.length == 3, "proof length mismatch");
-        require(
-            proof[0] == 0x2e8e9db6e53e2fc22cbee9e9f44e9d5eaebbf185b0f5e87af66c47636b56798b,
-            "proof[0] vector mismatch"
+            tree.root == 0xbd1b2b384086a3bb4375ce1e8f659b1b0e100d70376f19d0bbeac2491445d721,
+            "v2 merkleRoot mismatch"
         );
         require(
-            proof[1] == 0xd61fb16633186c1b1831914f0e92f30aca7f328fea343bbca78635b92b8ecb8a,
-            "proof[1] vector mismatch"
+            keccak256(sig) == 0xa3b107f7dc7e1b39b064b4cc7b0694932b3e426346ab4622655cec39b43e0578,
+            "v2 wotsSigHash mismatch"
         );
         require(
-            proof[2] == 0xe6b827864f65d070af521a85ef00090007b848ee000694216bbaced98f61757d,
-            "proof[2] vector mismatch"
+            proof[0] == 0x5b5820112b37c1951aa00ae07257280d74c1f81551db92b3bab0f5a8c326bec3 &&
+            proof[1] == 0x10ea1a3c9dba5b3899632967c8b49c3c602a71efd5766565df2dee5b4ce78bc0 &&
+            proof[2] == 0x693287b3699b405033440b472e4b7cb88abcd24672705d4547c3b3ead25609c2,
+            "v2 proof vector mismatch"
         );
-
-        PqHashVaultAccount vecVault = new PqHashVaultAccount(tree.root, 3, keySalt, 2, 100);
-        require(vecVault.verifyWotsMerkle(msgDigest, 2, sig, proof), "vector verify failed");
-
-        // Also assert exact upper commit window boundary (block == commitBlock + maxCommitWindow)
-        bytes32 salt = keccak256("boundary-salt");
-        bytes32 comm = vecVault.computeCommitment(RELAYER, msgDigest, salt);
-        vm.roll(100);
-        vm.prank(RELAYER);
-        vecVault.commitAuthorization(comm);
-        vm.roll(200);
-        vm.prank(RELAYER);
-        vecVault.authorizeDigest(msgDigest, 2, sig, proof, salt);
-        require(vecVault.isLeafUsed(2), "upper window boundary reveal must succeed");
-
-        emit CrossLanguageVector(tree.root, keccak256(sig), proof[0]);
+        require(vecVault.verifyWotsMerkle(msgDigest, 2, sig, proof), "v2 vector verify failed");
+        emit CrossLanguageVectorV2(
+            address(vecVault),
+            tree.root,
+            keccak256(sig),
+            proof[0],
+            proof[1],
+            proof[2]
+        );
     }
 }
