@@ -268,6 +268,23 @@ impl MarginAccount {
             .checked_add(self.variation_margin)
             .ok_or(DeCcpError::ArithmeticOverflow)
     }
+
+    /// Unified margin consumption helper shared by collateral seizure and default
+    /// waterfall settlement so `initial_margin + variation_margin == encumbered_collateral`
+    /// always holds.
+    pub(crate) fn consume_encumbrance(&mut self, amount: u128) -> Result<(), DeCcpError> {
+        self.encumbered_collateral = self
+            .encumbered_collateral
+            .checked_sub(amount)
+            .ok_or(DeCcpError::InvalidState)?;
+        if self.initial_margin > self.encumbered_collateral {
+            self.initial_margin = self.encumbered_collateral;
+        }
+        self.variation_margin = self
+            .encumbered_collateral
+            .saturating_sub(self.initial_margin);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

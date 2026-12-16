@@ -174,10 +174,7 @@ impl ClearingBook {
                         .margins
                         .get_mut(&id_key(&participant))
                         .ok_or(DeCcpError::UnknownParticipant)?;
-                    margin.encumbered_collateral = margin
-                        .encumbered_collateral
-                        .checked_sub(draw.amount)
-                        .ok_or(DeCcpError::InvalidState)?;
+                    margin.consume_encumbrance(draw.amount)?;
                 }
                 DefaultSourceKind::DefaulterFund | DefaultSourceKind::MutualizedFund => {
                     let participant = draw.participant_id.ok_or(DeCcpError::InvalidState)?;

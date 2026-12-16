@@ -145,6 +145,23 @@ fn participant_suspend_reactivate_exit_and_collateral_release() {
     )
     .unwrap();
     assert_eq!(book.participant(&id(20)).unwrap().default_fund_remaining, 0);
+    // Returning default fund puts member into wind-down-only Suspended status and blocks reactivation.
+    assert_eq!(
+        book.participant(&id(20)).unwrap().status,
+        ParticipantStatus::Suspended
+    );
+    let react_after_df = fixture.approval(participant_status_approval_digest(
+        &id(29),
+        &id(20),
+        ParticipantStatus::Active,
+        &id(96),
+        113,
+        200,
+    ));
+    assert_eq!(
+        book.reactivate_participant(id(29), id(20), id(96), 113, 200, &react_after_df, 113),
+        Err(DeCcpError::ParticipantNotActive)
+    );
 
     book.exit_participant(id(16), id(20), id(98), 110, 200, &exit_approval, 114)
         .unwrap();

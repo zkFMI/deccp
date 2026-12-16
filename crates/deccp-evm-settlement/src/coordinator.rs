@@ -426,35 +426,155 @@ impl SettlementCoordinator {
     }
 }
 
-/// Splits one RFC-4180 CSV line honoring quoted fields and escaped quotes `""`.
-fn parse_csv_row(line: &str, line_no: usize) -> Result<Vec<String>, CoordinatorError> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut chars = line.chars().peekable();
+/// Parses full RFC 4180 CSV input into records (supporting quoted newlines,
+/// escaped quotes `""`, preserving whitespace inside quotes, and rejecting
+/// trailing characters after a closing quote).
+fn parse_csv_records(csv: &str) -> Result<Vec<(usize, Vec<String>)>, CoordinatorError> {
+    let mut records = Vec::new();
+    let mut current_row = Vec::new();
+    let mut current_field = String::new();
+    let mut chars = csv.chars().peekable();
     let mut in_quotes = false;
+    let mut field_was_quoted = false;
+    let mut after_closing_quote = false;
     let mut field_started = false;
+    let mut line_no = 1usize;
+    let mut row_start_line = 1usize;
+
+    let finalize_field = |row: &mut Vec<String>,
+                          field: &mut String,
+                          was_quoted: &mut bool,
+                          after_quote: &mut bool,
+                          started: &mut bool| {
+        if *was_quoted {
+            row.push(std::mem::take(field));
+        } else {
+            row.push(field.trim().to_string());
+            field.clear();
+        }
+        *was_quoted = false;
+        *after_quote = false;
+        *started = false;
+    };
+
     while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    current.push('"');
+                    current_field.push('"');
                 } else {
                     in_quotes = false;
+                    after_closing_quote = true;
                 }
             } else {
-                current.push(ch);
+                if ch == '\n' {
+                    line_no += 1;
+                }
+                current_field.push(ch);
+            }
+        } else if after_closing_quote {
+            match ch {
+                ',' => {
+                    finalize_field(
+                        &mut current_row,
+                        &mut current_field,
+                        &mut field_was_quoted,
+                        &mut after_closing_quote,
+                        &mut field_started,
+                    );
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    finalize_field(
+                        &mut current_row,
+                        &mut current_field,
+                        &mut field_was_quoted,
+                        &mut after_closing_quote,
+                        &mut field_started,
+                    );
+                    if !current_row.is_empty() {
+                        records.push((row_start_line, std::mem::take(&mut current_row)));
+                    }
+                    line_no += 1;
+                    row_start_line = line_no;
+                }
+                '\n' => {
+                    finalize_field(
+                        &mut current_row,
+                        &mut current_field,
+                        &mut field_was_quoted,
+                        &mut after_closing_quote,
+                        &mut field_started,
+                    );
+                    if !current_row.is_empty() {
+                        records.push((row_start_line, std::mem::take(&mut current_row)));
+                    }
+                    line_no += 1;
+                    row_start_line = line_no;
+                }
+                _ => {
+                    return Err(CoordinatorError::CsvParse {
+                        line: line_no,
+                        message: "unexpected character after closing quote".into(),
+                    });
+                }
             }
         } else {
             match ch {
                 ',' => {
-                    fields.push(current.trim().to_string());
-                    current.clear();
-                    field_started = false;
+                    finalize_field(
+                        &mut current_row,
+                        &mut current_field,
+                        &mut field_was_quoted,
+                        &mut after_closing_quote,
+                        &mut field_started,
+                    );
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    if !current_row.is_empty() || !current_field.trim().is_empty() {
+                        finalize_field(
+                            &mut current_row,
+                            &mut current_field,
+                            &mut field_was_quoted,
+                            &mut after_closing_quote,
+                            &mut field_started,
+                        );
+                        records.push((row_start_line, std::mem::take(&mut current_row)));
+                    } else {
+                        current_field.clear();
+                        field_started = false;
+                    }
+                    line_no += 1;
+                    row_start_line = line_no;
+                }
+                '\n' => {
+                    if !current_row.is_empty() || !current_field.trim().is_empty() {
+                        finalize_field(
+                            &mut current_row,
+                            &mut current_field,
+                            &mut field_was_quoted,
+                            &mut after_closing_quote,
+                            &mut field_started,
+                        );
+                        records.push((row_start_line, std::mem::take(&mut current_row)));
+                    } else {
+                        current_field.clear();
+                        field_started = false;
+                    }
+                    line_no += 1;
+                    row_start_line = line_no;
                 }
                 '"' if !field_started => {
                     in_quotes = true;
+                    field_was_quoted = true;
                     field_started = true;
+                    current_field.clear();
                 }
                 '"' => {
                     return Err(CoordinatorError::CsvParse {
@@ -466,19 +586,29 @@ fn parse_csv_row(line: &str, line_no: usize) -> Result<Vec<String>, CoordinatorE
                     if !ch.is_whitespace() {
                         field_started = true;
                     }
-                    current.push(ch);
+                    current_field.push(ch);
                 }
             }
         }
     }
+
     if in_quotes {
         return Err(CoordinatorError::CsvParse {
             line: line_no,
             message: "unterminated quoted field".into(),
         });
     }
-    fields.push(current.trim().to_string());
-    Ok(fields)
+    if !current_row.is_empty() || field_was_quoted || !current_field.trim().is_empty() {
+        finalize_field(
+            &mut current_row,
+            &mut current_field,
+            &mut field_was_quoted,
+            &mut after_closing_quote,
+            &mut field_started,
+        );
+        records.push((row_start_line, current_row));
+    }
+    Ok(records)
 }
 
 /// Parses a corporate obligations CSV with exact header
@@ -486,14 +616,8 @@ fn parse_csv_row(line: &str, line_no: usize) -> Result<Vec<String>, CoordinatorE
 pub fn parse_obligations_csv(csv: &str) -> Result<Vec<CorporateObligationInput>, CoordinatorError> {
     let mut out = Vec::new();
     let mut seen_ids = BTreeSet::new();
-    for (idx, raw_line) in csv.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let cols = parse_csv_row(line, line_no)?;
-        if line_no == 1
+    for (rec_idx, (line_no, cols)) in parse_csv_records(csv)?.into_iter().enumerate() {
+        if rec_idx == 0
             && cols.len() == 4
             && cols[0] == "obligation_id"
             && cols[1] == "payer_id_hex"
@@ -625,6 +749,51 @@ pub fn export_net_legs_csv(
     out
 }
 
+/// Lossless RFC 4648 Base32 (no padding) encoding of a 20-byte EVM address
+/// into exactly 32 uppercase alphanumeric characters (`<= Max34Text` in ISO 20022).
+fn iso_evm_account_id(addr: &[u8; 20]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::with_capacity(32);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in addr {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Maps a currency or stablecoin ticker into a strict 3-letter ISO 4217 code
+/// (`[A-Z]{3}`) while preserving the exact token symbol in remittance metadata.
+fn iso4217_currency_code(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "USDC" | "USDT" | "PYUSD" | "USDP" | "USDS" | "DAI" => "USD".into(),
+        "EURC" | "EURS" | "EUROC" | "EURE" => "EUR".into(),
+        "JPYC" | "GYEN" => "JPY".into(),
+        "GBPC" => "GBP".into(),
+        "CHFC" => "CHF".into(),
+        "SGDC" | "XSGD" => "SGD".into(),
+        _ if upper.len() == 3 && upper.bytes().all(|b| b.is_ascii_uppercase()) => upper,
+        _ => "XXX".into(),
+    }
+}
+
+/// Truncates a string to at most `max_chars` ASCII-safe characters for ISO 20022
+/// `Max35Text` fields.
+fn iso_max_text(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+/// Derives a `Max35Text`-compliant transaction identifier (`TX-` + 32 hex chars = 35 chars).
+fn iso_tx_id(tx_hash: &[u8; 32]) -> String {
+    format!("TX-{}", hex::encode(&tx_hash[..16]))
+}
+
 /// Exports planned net legs as an ISO 20022 `pain.001.001.09` Customer Credit
 /// Transfer Initiation XML document for corporate TMS ingestion.
 pub fn export_iso20022_pain001_xml(
@@ -638,9 +807,11 @@ pub fn export_iso20022_pain001_xml(
         acc.checked_add(leg.amount_base_units)
             .ok_or(CoordinatorError::ArithmeticOverflow)
     })?;
-    let msg_id = xml_escape(message_id);
+    let msg_id_clean = iso_max_text(message_id, 35);
+    let msg_id = xml_escape(&msg_id_clean);
     let cre_dt = xml_escape(creation_datetime_iso);
-    let ccy = xml_escape(currency);
+    let ccy = iso4217_currency_code(currency);
+    let token_sym = xml_escape(currency);
     let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:pain.001.001.09\">\n\
@@ -650,6 +821,7 @@ pub fn export_iso20022_pain001_xml(
                <CreDtTm>{cre_dt}</CreDtTm>\n\
                <NbOfTxs>{}</NbOfTxs>\n\
                <CtrlSum>{}</CtrlSum>\n\
+               <InitgPty><Nm>DeCCP</Nm></InitgPty>\n\
              </GrpHdr>\n",
         legs.len(),
         format_decimal_units(ctrl_sum, decimals)
@@ -658,24 +830,32 @@ pub fn export_iso20022_pain001_xml(
     for (idx, leg) in legs.iter().enumerate() {
         let amt = format_decimal_units(leg.amount_base_units, decimals);
         let e2e = iso_end_to_end_id(&leg.instruction_context_digest);
+        let suffix = format!("-L{idx}");
+        let pmt_inf_id = xml_escape(&format!(
+            "{}{suffix}",
+            iso_max_text(&msg_id_clean, 35usize.saturating_sub(suffix.len()))
+        ));
         let debtor = hex::encode(leg.payer_id);
         let creditor = hex::encode(leg.payee_id);
+        let debtor_b32 = iso_evm_account_id(&leg.payer_address);
+        let creditor_b32 = iso_evm_account_id(&leg.payee_address);
         let debtor_evm = hex::encode(leg.payer_address);
         let creditor_evm = hex::encode(leg.payee_address);
         xml.push_str(&format!(
             "    <PmtInf>\n\
-               <PmtInfId>{msg_id}-L{idx}</PmtInfId>\n\
+               <PmtInfId>{pmt_inf_id}</PmtInfId>\n\
                <PmtMtd>TRF</PmtMtd>\n\
                <ReqdExctnDt><Dt>{exec_dt}</Dt></ReqdExctnDt>\n\
                <Dbtr><Nm>{debtor}</Nm></Dbtr>\n\
-               <DbtrAcct><Id><Othr><Id>0x{debtor_evm}</Id></Othr></Id></DbtrAcct>\n\
+               <DbtrAcct><Id><Othr><Id>{debtor_b32}</Id><SchmeNm><Prtry>EVM-B32</Prtry></SchmeNm></Othr></Id></DbtrAcct>\n\
                <DbtrAgt><FinInstnId><Othr><Id>NOTPROVIDED</Id></Othr></FinInstnId></DbtrAgt>\n\
                <CdtTrfTxInf>\n\
                  <PmtId><EndToEndId>{e2e}</EndToEndId></PmtId>\n\
                  <Amt><InstdAmt Ccy=\"{ccy}\">{amt}</InstdAmt></Amt>\n\
                  <CdtrAgt><FinInstnId><Othr><Id>NOTPROVIDED</Id></Othr></FinInstnId></CdtrAgt>\n\
                  <Cdtr><Nm>{creditor}</Nm></Cdtr>\n\
-                 <CdtrAcct><Id><Othr><Id>0x{creditor_evm}</Id></Othr></Id></CdtrAcct>\n\
+                 <CdtrAcct><Id><Othr><Id>{creditor_b32}</Id><SchmeNm><Prtry>EVM-B32</Prtry></SchmeNm></Othr></Id></CdtrAcct>\n\
+                 <RmtInf><Ustrd>token={token_sym};from=0x{debtor_evm};to=0x{creditor_evm}</Ustrd></RmtInf>\n\
                </CdtTrfTxInf>\n\
              </PmtInf>\n"
         ));
@@ -686,8 +866,8 @@ pub fn export_iso20022_pain001_xml(
 
 /// Exports a settled multilateral net cycle as an ISO 20022 `camt.053.001.08`
 /// Bank-to-Customer Statement reconciliation artifact bound to the EVM `tx_hash`.
-/// Emits `DBIT` and `CRDT` entries per settled leg with account and header
-/// metadata in schema element order.
+/// Emits `DBIT` and `CRDT` entries per settled leg with account, `BkTxCd`, and
+/// counterparty (`DbtrAcct` / `CdtrAcct`) metadata in schema element order.
 pub fn export_iso20022_camt053_xml(
     statement_id: &str,
     creation_datetime_iso: &str,
@@ -696,11 +876,13 @@ pub fn export_iso20022_camt053_xml(
     decimals: u8,
     legs: &[StablecoinNetLeg],
 ) -> String {
-    let stmt_id = xml_escape(statement_id);
+    let stmt_id = xml_escape(&iso_max_text(statement_id, 35));
     let cre_dt = xml_escape(creation_datetime_iso);
     let dt_part = xml_escape(iso_date_part(creation_datetime_iso));
-    let ccy = xml_escape(currency);
+    let ccy = iso4217_currency_code(currency);
+    let token_sym = xml_escape(currency);
     let tx_hex = hex::encode(tx_hash);
+    let tx_id_max35 = iso_tx_id(&tx_hash);
     let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:camt.053.001.08\">\n\
@@ -720,21 +902,27 @@ pub fn export_iso20022_camt053_xml(
     for leg in legs {
         let amt = format_decimal_units(leg.amount_base_units, decimals);
         let e2e = iso_end_to_end_id(&leg.instruction_context_digest);
+        let payer_b32 = iso_evm_account_id(&leg.payer_address);
+        let payee_b32 = iso_evm_account_id(&leg.payee_address);
         let payer_evm = hex::encode(leg.payer_address);
         let payee_evm = hex::encode(leg.payee_address);
-        for (ind, acct_evm) in [("DBIT", &payer_evm), ("CRDT", &payee_evm)] {
+        for (ind, fmly, party_tag, acct_b32, acct_hex) in [
+            ("DBIT", "ICDT", "DbtrAcct", &payer_b32, &payer_evm),
+            ("CRDT", "RCDT", "CdtrAcct", &payee_b32, &payee_evm),
+        ] {
             xml.push_str(&format!(
                 "      <Ntry>\n\
                    <Amt Ccy=\"{ccy}\">{amt}</Amt>\n\
                    <CdtDbtInd>{ind}</CdtDbtInd>\n\
                    <Sts><Cd>BOOK</Cd></Sts>\n\
-                   <NtryDtls><TxDtls><Refs><EndToEndId>{e2e}</EndToEndId><TxId>{tx_hex}</TxId></Refs><RltdPties><DbtrAcct><Id><Othr><Id>0x{acct_evm}</Id></Othr></Id></DbtrAcct></RltdPties></TxDtls></NtryDtls>\n\
+                   <BkTxCd><Domn><Cd>PMNT</Cd><Fmly><Cd>{fmly}</Cd><SubFmlyCd>ESCT</SubFmlyCd></Fmly></Domn></BkTxCd>\n\
+                   <NtryDtls><TxDtls><Refs><EndToEndId>{e2e}</EndToEndId><TxId>{tx_id_max35}</TxId></Refs><RltdPties><{party_tag}><Id><Othr><Id>{acct_b32}</Id><SchmeNm><Prtry>EVM-B32</Prtry></SchmeNm></Othr></Id></{party_tag}></RltdPties><AddtlTxInf>token={token_sym};evm=0x{acct_hex}</AddtlTxInf></TxDtls></NtryDtls>\n\
                  </Ntry>\n"
             ));
         }
     }
     xml.push_str(&format!(
-        "      <AddtlStmtInf>evm_tx=0x{tx_hex}</AddtlStmtInf>\n\
+        "      <AddtlStmtInf>token={token_sym};evm_tx=0x{tx_hex}</AddtlStmtInf>\n\
              </Stmt>\n\
            </BkToCstmrStmt>\n\
          </Document>\n"
@@ -848,6 +1036,9 @@ mod tests {
             .unwrap();
         assert!(pain.contains("<CtrlSum>50.000000</CtrlSum>"));
         assert!(pain.contains("<NbOfTxs>2</NbOfTxs>"));
+        assert!(pain.contains("<InitgPty><Nm>DeCCP</Nm></InitgPty>"));
+        assert!(pain.contains("Ccy=\"USD\""));
+        assert!(pain.contains("EVM-B32"));
         let camt = export_iso20022_camt053_xml(
             "STMT-001",
             "2026-12-16T08:05:00Z",
@@ -857,6 +1048,27 @@ mod tests {
             &legs,
         );
         assert!(camt.contains(&format!("evm_tx=0x{}", hex::encode(id(0xAA)))));
+        assert!(camt.contains("<BkTxCd>"));
+        assert!(camt.contains("<DbtrAcct>"));
+        assert!(camt.contains("<CdtrAcct>"));
+        assert!(camt.contains(&format!("<TxId>{}</TxId>", iso_tx_id(&id(0xAA)))));
+        assert_eq!(iso_tx_id(&id(0xAA)).len(), 35);
+        assert_eq!(iso_evm_account_id(&addr(0x11)).len(), 32);
+
+        // RFC-4180 CSV parser: handles quoted newlines, preserves inner spaces, rejects trailing junk after closing quote
+        let quoted_csv = format!(
+            "obligation_id,payer_id_hex,payee_id_hex,amount_base_units\n\"ob\n 1 \",{},{},100\n",
+            hex::encode(a),
+            hex::encode(b),
+        );
+        let parsed = parse_obligations_csv(&quoted_csv).unwrap();
+        assert_eq!(parsed[0].obligation_id, "ob\n 1 ");
+        let bad_csv = format!(
+            "obligation_id,payer_id_hex,payee_id_hex,amount_base_units\n\"ob1\"junk,{},{},100\n",
+            hex::encode(a),
+            hex::encode(b),
+        );
+        assert!(parse_obligations_csv(&bad_csv).is_err());
     }
 
     #[test]

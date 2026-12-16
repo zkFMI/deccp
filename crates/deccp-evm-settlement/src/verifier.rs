@@ -57,6 +57,8 @@ pub struct VerifiedEvmSettlement {
     pub tx_hash: [u8; 32],
     pub cycle_settled_log_index: u64,
     pub mode: StablecoinRailMode,
+    /// Exact router execution mode code emitted on-chain (`1..=3` single-token, `4..=6` multi-token PvP).
+    pub router_mode_code: u8,
 }
 
 /// Multi-currency PvP settlement plan verified against `MultiTokenCycleSettled`
@@ -284,6 +286,7 @@ impl EvmFinalityVerifier {
             tx_hash,
             cycle_settled_log_index,
             mode,
+            router_mode_code: mode.router_mode_code(),
         })
     }
 
@@ -433,6 +436,7 @@ impl EvmFinalityVerifier {
             tx_hash,
             cycle_settled_log_index,
             mode,
+            router_mode_code: mode_code,
         })
     }
 }
@@ -441,6 +445,10 @@ impl EvmFinalityVerifier {
 enum RegisteredCycleSettlement {
     OnChain {
         plan: StablecoinSettlementPlan,
+        tx_hash: [u8; 32],
+    },
+    MultiTokenOnChain {
+        plan: MultiTokenSettlementPlan,
         tx_hash: [u8; 32],
     },
     CompleteOffset(ZeroTransferOffsetSettlement),
@@ -481,6 +489,16 @@ impl<'a, B: DeFmiPort> EvmCycleSettlementPort<'a, B> {
     ) -> Result<(), EvmSettlementError> {
         let key = plan.proposal_digest;
         let candidate = RegisteredCycleSettlement::OnChain { plan, tx_hash };
+        self.register_entry(key, candidate)
+    }
+
+    pub fn register_multi_token_settlement(
+        &mut self,
+        plan: MultiTokenSettlementPlan,
+        tx_hash: [u8; 32],
+    ) -> Result<(), EvmSettlementError> {
+        let key = plan.proposal_digest;
+        let candidate = RegisteredCycleSettlement::MultiTokenOnChain { plan, tx_hash };
         self.register_entry(key, candidate)
     }
 
@@ -625,6 +643,19 @@ impl<B: DeFmiPort> DeFmiPort for EvmCycleSettlementPort<'_, B> {
                 if verified.receipt != *receipt {
                     return Err(
                         "supplied settlement receipt differs from finalized EVM receipt".into(),
+                    );
+                }
+                Ok(())
+            }
+            RegisteredCycleSettlement::MultiTokenOnChain { plan, tx_hash } => {
+                let verified = self
+                    .verifier
+                    .verify_multi_token_plan_settlement(plan, *tx_hash, now)
+                    .map_err(|e| e.to_string())?;
+                if verified.receipt != *receipt {
+                    return Err(
+                        "supplied settlement receipt differs from finalized multi-token EVM receipt"
+                            .into(),
                     );
                 }
                 Ok(())

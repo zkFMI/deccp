@@ -296,9 +296,11 @@ impl ClearingBook {
         if self.eligible_collateral(&request.participant_id, now)? < required {
             return Err(DeCcpError::InsufficientCollateral);
         }
-        if required < self.unsettled_risk(&id_key(&request.participant_id))?
-            || required < self.open_cycle_payable_risk(&request.participant_id)?
-        {
+        let total_required_risk = self
+            .unsettled_risk(&id_key(&request.participant_id))?
+            .checked_add(self.open_cycle_payable_risk(&request.participant_id)?)
+            .ok_or(DeCcpError::ArithmeticOverflow)?;
+        if required < total_required_risk {
             return Err(DeCcpError::InsufficientMargin);
         }
         let account = self
@@ -420,7 +422,9 @@ impl ClearingBook {
         match (participant.status, target) {
             (ParticipantStatus::Active, ParticipantStatus::Suspended) => {}
             (ParticipantStatus::Suspended, ParticipantStatus::Active) => {
-                if participant.eligibility.valid_until < now {
+                if participant.eligibility.valid_until < now
+                    || participant.default_fund_remaining == 0
+                {
                     return Err(DeCcpError::ParticipantNotActive);
                 }
             }
@@ -464,7 +468,7 @@ impl ClearingBook {
                         .is_some_and(|c| c.status == CycleStatus::Open)
             })
             .try_fold(0_u128, |acc, ob| {
-                acc.checked_add(ob.amount)
+                acc.checked_add(ob.risk_value)
                     .ok_or(DeCcpError::ArithmeticOverflow)
             })
     }
@@ -521,10 +525,15 @@ impl ClearingBook {
         defmi
             .verify_settlement(&expected_context, &receipt, now)
             .map_err(DeCcpError::DeFmiEvidenceRejected)?;
-        self.participants
+        let member = self
+            .participants
             .get_mut(&id_key(&participant_id))
-            .ok_or(DeCcpError::UnknownParticipant)?
-            .default_fund_remaining = 0;
+            .ok_or(DeCcpError::UnknownParticipant)?;
+        member.default_fund_remaining = 0;
+        // Returning the default fund places the participant into wind-down-only
+        // Suspended status; reactivation requires a positive default fund, so
+        // only orderly exit remains valid.
+        member.status = ParticipantStatus::Suspended;
         self.consume_operation(&operation_id)
     }
 
@@ -680,6 +689,7 @@ impl ClearingBook {
             return Err(DeCcpError::CollateralUnavailable);
         }
         let owner_id = lot.owner_id;
+        let lot_was_active_eligible = lot.valid_until >= now;
         let lot_eligible = lot.eligible_value()?;
         let case = self
             .defaults
@@ -717,17 +727,21 @@ impl ClearingBook {
             .get_mut(&id_key(&lot_id))
             .ok_or(DeCcpError::UnknownCollateral)?
             .status = CollateralStatus::Seized;
-        // Deduct seized eligible value from encumbered margin so the same
-        // collateral cannot be double-counted in a subsequent default waterfall.
-        if let Some(margin) = self.margins.get_mut(&id_key(&owner_id)) {
-            let deduction = lot_eligible.min(margin.encumbered_collateral);
-            margin.encumbered_collateral -= deduction;
-            if margin.initial_margin > margin.encumbered_collateral {
-                margin.initial_margin = margin.encumbered_collateral;
+        // Deduct seized eligible value from encumbered margin only when the
+        // seized lot was active/eligible at `now`, keeping `initial_margin +
+        // variation_margin == encumbered_collateral` and never over-deducting
+        // valid margin when seizing an already-expired lot.
+        if lot_was_active_eligible {
+            let remaining_eligible = self.eligible_collateral(&owner_id, now)?;
+            if let Some(margin) = self.margins.get_mut(&id_key(&owner_id)) {
+                let capped_by_remaining = margin
+                    .encumbered_collateral
+                    .saturating_sub(remaining_eligible);
+                let deduction = lot_eligible
+                    .min(margin.encumbered_collateral)
+                    .max(capped_by_remaining);
+                margin.consume_encumbrance(deduction)?;
             }
-            margin.variation_margin = margin
-                .encumbered_collateral
-                .saturating_sub(margin.initial_margin);
         }
         self.consume_operation(&operation_id)
     }
