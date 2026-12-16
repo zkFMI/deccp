@@ -204,8 +204,9 @@ impl MultiRpcQuorumClient {
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(EvmSettlementError::RpcTransport("worker panicked".into())))
+                    h.join().unwrap_or_else(|_| {
+                        Err(EvmSettlementError::RpcTransport("worker panicked".into()))
+                    })
                 })
                 .collect()
         });

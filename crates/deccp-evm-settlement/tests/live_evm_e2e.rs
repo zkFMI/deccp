@@ -24,7 +24,6 @@ use zkfmi_crypto::{
     suite::Version,
 };
 
-
 /// Real public testnet (Avalanche Fuji / Ethereum Sepolia) two-stage E2E driver
 /// invoked by `contracts/scripts/deploy_and_run_testnet.sh`.
 ///
@@ -141,10 +140,14 @@ fn live_public_testnet_eip3009_e2e() {
                 default_fund_proof_digest: id(tag + 50),
                 admitted_at: now,
             };
-            let app =
-                QuorumApproval::sign(&authorities, adm.statement_digest().unwrap(), &[(id(1), &gov1)])
-                    .unwrap();
-            book.admit_participant(adm, &base, &app, &base, now).unwrap();
+            let app = QuorumApproval::sign(
+                &authorities,
+                adm.statement_digest().unwrap(),
+                &[(id(1), &gov1)],
+            )
+            .unwrap();
+            book.admit_participant(adm, &base, &app, &base, now)
+                .unwrap();
 
             let lot = CollateralLot {
                 operation_id: id(tag + 60),
@@ -441,10 +444,12 @@ fn live_anvil_eip3009_pqc_netting_e2e() {
     use k256::ecdsa::SigningKey;
 
     let rpc_url = std::env::var("EVM_E2E_RPC_URL").expect("EVM_E2E_RPC_URL");
-    let router_addr = parse_hex_fixed::<20>(&std::env::var("EVM_E2E_ROUTER_ADDR").unwrap()).unwrap();
+    let router_addr =
+        parse_hex_fixed::<20>(&std::env::var("EVM_E2E_ROUTER_ADDR").unwrap()).unwrap();
     let token_addr = parse_hex_fixed::<20>(&std::env::var("EVM_E2E_TOKEN_ADDR").unwrap()).unwrap();
     let sender_addr = std::env::var("EVM_E2E_SENDER_ADDR").unwrap();
-    let alice_pk_bytes = parse_hex_fixed::<32>(&std::env::var("EVM_E2E_ALICE_PK").unwrap()).unwrap();
+    let alice_pk_bytes =
+        parse_hex_fixed::<32>(&std::env::var("EVM_E2E_ALICE_PK").unwrap()).unwrap();
     let bob_pk_bytes = parse_hex_fixed::<32>(&std::env::var("EVM_E2E_BOB_PK").unwrap()).unwrap();
     let alice_addr = parse_hex_fixed::<20>(&std::env::var("EVM_E2E_ALICE_ADDR").unwrap()).unwrap();
     let bob_addr = parse_hex_fixed::<20>(&std::env::var("EVM_E2E_BOB_ADDR").unwrap()).unwrap();

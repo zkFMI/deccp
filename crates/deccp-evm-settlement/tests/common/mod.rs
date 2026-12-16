@@ -35,7 +35,6 @@ use zkfmi_crypto::{
     traits::Signer as _,
 };
 
-
 pub fn id(tag: u8) -> Identifier {
     [tag; 32]
 }
@@ -319,8 +318,14 @@ pub fn build_fixture_cycle(
             collateral_salt: coll_salt,
             margin_salt,
         };
-        book.post_collateral_for_policy(Some(&policy), lot, &base, Some((&pqc_cov, &openings)), now)
-            .expect("post collateral");
+        book.post_collateral_for_policy(
+            Some(&policy),
+            lot,
+            &base,
+            Some((&pqc_cov, &openings)),
+            now,
+        )
+        .expect("post collateral");
 
         let margin_req = MarginUpdate {
             operation_id: id(tag + 70),
@@ -512,7 +517,9 @@ pub fn synthetic_cycle_receipt(
     cycle_data.extend_from_slice(&word_address(plan.asset_spec.token_address));
     cycle_data.extend_from_slice(&plan.legs_hash());
     cycle_data.extend_from_slice(&word_u64(plan.legs.len() as u64));
-    cycle_data.extend_from_slice(&word_u64(u64::from(plan.asset_spec.mode.router_mode_code())));
+    cycle_data.extend_from_slice(&word_u64(u64::from(
+        plan.asset_spec.mode.router_mode_code(),
+    )));
     logs.push(EvmLog {
         address: plan.asset_spec.router_address,
         topics: vec![
@@ -533,4 +540,3 @@ pub fn synthetic_cycle_receipt(
         logs,
     }
 }
-

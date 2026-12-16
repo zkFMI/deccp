@@ -963,9 +963,7 @@ impl ClearingBook {
         Ok(())
     }
 
-    pub fn deployment_crypto_policy(
-        &self,
-    ) -> Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy> {
+    pub fn deployment_crypto_policy(&self) -> Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy> {
         self.deployment_crypto_policy.as_ref()
     }
 
@@ -1456,7 +1454,10 @@ impl ClearingBook {
         policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
         lot: CollateralLot,
         defmi: &P,
-        pqc_coverage: Option<(&pqc::PqcCollateralCoverageProof, &pqc::CollateralCoverageOpenings)>,
+        pqc_coverage: Option<(
+            &pqc::PqcCollateralCoverageProof,
+            &pqc::CollateralCoverageOpenings,
+        )>,
         now: u64,
     ) -> Result<(), DeCcpError> {
         let active_policy = self.resolve_effective_policy(policy)?.cloned();
@@ -1737,9 +1738,7 @@ impl ClearingBook {
     ) -> Result<NettingProposal, DeCcpError> {
         let active_policy = self.resolve_effective_policy(policy)?;
         let proposal = self.prepare_close_unchecked_policy(cycle_id)?;
-        if let Some(active) =
-            active_policy.filter(|p| p.mode == zkfmi_crypto::mode::PqcMode::On)
-        {
+        if let Some(active) = active_policy.filter(|p| p.mode == zkfmi_crypto::mode::PqcMode::On) {
             let (proof, openings) = pqc_conservation.ok_or(DeCcpError::InvalidCollateral)?;
             let cycle = self
                 .cycles
@@ -1763,8 +1762,7 @@ impl ClearingBook {
                     .checked_add(obligation.amount)
                     .ok_or(DeCcpError::ArithmeticOverflow)?;
                 input_amounts.push(
-                    u64::try_from(obligation.amount)
-                        .map_err(|_| DeCcpError::ArithmeticOverflow)?,
+                    u64::try_from(obligation.amount).map_err(|_| DeCcpError::ArithmeticOverflow)?,
                 );
             }
             let mut net_total: u128 = 0;
@@ -1773,9 +1771,8 @@ impl ClearingBook {
                 net_total = net_total
                     .checked_add(leg.amount)
                     .ok_or(DeCcpError::ArithmeticOverflow)?;
-                output_amounts.push(
-                    u64::try_from(leg.amount).map_err(|_| DeCcpError::ArithmeticOverflow)?,
-                );
+                output_amounts
+                    .push(u64::try_from(leg.amount).map_err(|_| DeCcpError::ArithmeticOverflow)?);
             }
             let netted_offset = gross_total
                 .checked_sub(net_total)

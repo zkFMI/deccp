@@ -119,8 +119,12 @@ impl PqcCollateralCoverageProof {
         policy
             .require_proof_security(ProofSecurity::PostQuantum)
             .map_err(|_| DeCcpError::InvalidCollateral)?;
-        let collateral_ctx =
-            collateral_context(clearing_book_id, member_id, collateral_lot_id, defmi_lock_id);
+        let collateral_ctx = collateral_context(
+            clearing_book_id,
+            member_id,
+            collateral_lot_id,
+            defmi_lock_id,
+        );
         let margin_ctx =
             collateral_context(clearing_book_id, member_id, margin_lot_id, defmi_lock_id);
         let excess_ctx =
@@ -413,8 +417,12 @@ mod tests {
             defmi_lock_id: lock_id,
             margin_lot_id: [0x11; 32],
             excess_lot_id: [0x12; 32],
-            expected_collateral: HashCommitment(cov.collateral.commitment.clone().try_into().unwrap()),
-            expected_margin: HashCommitment(cov.required_margin.commitment.clone().try_into().unwrap()),
+            expected_collateral: HashCommitment(
+                cov.collateral.commitment.clone().try_into().unwrap(),
+            ),
+            expected_margin: HashCommitment(
+                cov.required_margin.commitment.clone().try_into().unwrap(),
+            ),
         };
         cov.verify(&policy, &binding).unwrap();
 

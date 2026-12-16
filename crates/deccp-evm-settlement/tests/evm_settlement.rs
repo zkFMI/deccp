@@ -22,7 +22,6 @@ use zkfmi_crypto::{
     suite::{Suite, SuiteId, Version},
 };
 
-
 #[test]
 fn multi_rpc_quorum_verification_and_fail_closed_checks() {
     let now = 1_700_000_000u64;
@@ -49,23 +48,24 @@ fn multi_rpc_quorum_verification_and_fail_closed_checks() {
         timestamp: now + 60,
     };
 
-    let make_rpc = |name: &str, chain_id: u64, fin_num: u64, rec: EvmTxReceipt| -> Box<dyn EvmRpcEndpoint> {
-        let mut blocks = BTreeMap::new();
-        blocks.insert(100, tx_block.clone());
-        let mut receipts = BTreeMap::new();
-        receipts.insert(tx_hash, rec);
-        Box::new(InMemoryRpc {
-            name: name.into(),
-            chain_id,
-            latest: latest.clone(),
-            finalized: EvmBlockHeader {
-                number: fin_num,
-                ..finalized.clone()
-            },
-            blocks,
-            receipts,
-        })
-    };
+    let make_rpc =
+        |name: &str, chain_id: u64, fin_num: u64, rec: EvmTxReceipt| -> Box<dyn EvmRpcEndpoint> {
+            let mut blocks = BTreeMap::new();
+            blocks.insert(100, tx_block.clone());
+            let mut receipts = BTreeMap::new();
+            receipts.insert(tx_hash, rec);
+            Box::new(InMemoryRpc {
+                name: name.into(),
+                chain_id,
+                latest: latest.clone(),
+                finalized: EvmBlockHeader {
+                    number: fin_num,
+                    ..finalized.clone()
+                },
+                blocks,
+                receipts,
+            })
+        };
 
     // 2-of-3 quorum succeeds even if 1 RPC is Byzantine / wrong chain.
     let quorum = MultiRpcQuorumClient::new(
@@ -108,8 +108,7 @@ fn multi_rpc_quorum_verification_and_fail_closed_checks() {
 
     // Fail-closed: unfinalized block (finalized = 99 < tx block 100) must be rejected.
     let q_unfinalized =
-        MultiRpcQuorumClient::new(vec![make_rpc("rpc-1", 43_114, 99, receipt.clone())], 1)
-            .unwrap();
+        MultiRpcQuorumClient::new(vec![make_rpc("rpc-1", 43_114, 99, receipt.clone())], 1).unwrap();
     let err = EvmFinalityVerifier::new(q_unfinalized, EvmFinalityPolicy::production_finalized(3))
         .verify_plan_settlement(&authorities, &plan, tx_hash, now + 100)
         .unwrap_err();
@@ -155,8 +154,18 @@ fn multi_rpc_quorum_verification_and_fail_closed_checks() {
     // L-02: Quorum failure exposes redacted diagnostic counts without URLs.
     let failing_quorum = MultiRpcQuorumClient::new(
         vec![
-            make_rpc("rpc-a", 1, 102, synthetic_cycle_receipt(&plan, tx_hash, block_hash, 100, 1, true)),
-            make_rpc("rpc-b", 43_114, 102, synthetic_cycle_receipt(&plan, tx_hash, block_hash, 100, 1, true)),
+            make_rpc(
+                "rpc-a",
+                1,
+                102,
+                synthetic_cycle_receipt(&plan, tx_hash, block_hash, 100, 1, true),
+            ),
+            make_rpc(
+                "rpc-b",
+                43_114,
+                102,
+                synthetic_cycle_receipt(&plan, tx_hash, block_hash, 100, 1, true),
+            ),
         ],
         2,
     )
@@ -510,4 +519,3 @@ fn asset_id_versioned_binary_stability_and_mode2_mode3_calldata() {
         );
     }
 }
-

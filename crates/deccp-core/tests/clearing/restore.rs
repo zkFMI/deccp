@@ -163,7 +163,8 @@ fn pqc_on_book_refuses_policy_downgrade_and_binds_proofs_to_book_state() {
 
     let fixture = Fixture::new();
     let mut book = new_book(&fixture, 500);
-    book.set_deployment_crypto_policy(policy_on.clone()).unwrap();
+    book.set_deployment_crypto_policy(policy_on.clone())
+        .unwrap();
     admit(&mut book, &fixture, admission(10, 20, 30, 50));
     admit(&mut book, &fixture, admission(12, 21, 31, 50));
 
@@ -342,16 +343,14 @@ fn pqc_on_book_refuses_policy_downgrade_and_binds_proofs_to_book_state() {
     ];
     let bad_net_openings = NettingConservationOpenings {
         input_salts: bad_in.iter().map(|o| *o.opening().secret_bytes()).collect(),
-        output_salts: bad_out.iter().map(|o| *o.opening().secret_bytes()).collect(),
+        output_salts: bad_out
+            .iter()
+            .map(|o| *o.opening().secret_bytes())
+            .collect(),
     };
-    let bad_net_proof = PqcNettingConservationProof::prove(
-        policy_on.clone(),
-        book_id,
-        id(50),
-        bad_in,
-        bad_out,
-    )
-    .unwrap();
+    let bad_net_proof =
+        PqcNettingConservationProof::prove(policy_on.clone(), book_id, id(50), bad_in, bad_out)
+            .unwrap();
     assert_eq!(
         book.prepare_close_for_policy(
             Some(&policy_on),
@@ -372,17 +371,18 @@ fn pqc_on_book_refuses_policy_downgrade_and_binds_proofs_to_book_state() {
         AmountOpening::generate(80).unwrap(),
     ];
     let good_net_openings = NettingConservationOpenings {
-        input_salts: good_in.iter().map(|o| *o.opening().secret_bytes()).collect(),
-        output_salts: good_out.iter().map(|o| *o.opening().secret_bytes()).collect(),
+        input_salts: good_in
+            .iter()
+            .map(|o| *o.opening().secret_bytes())
+            .collect(),
+        output_salts: good_out
+            .iter()
+            .map(|o| *o.opening().secret_bytes())
+            .collect(),
     };
-    let good_net_proof = PqcNettingConservationProof::prove(
-        policy_on.clone(),
-        book_id,
-        id(50),
-        good_in,
-        good_out,
-    )
-    .unwrap();
+    let good_net_proof =
+        PqcNettingConservationProof::prove(policy_on.clone(), book_id, id(50), good_in, good_out)
+            .unwrap();
     let proposal = book
         .prepare_close_for_policy(
             Some(&policy_on),

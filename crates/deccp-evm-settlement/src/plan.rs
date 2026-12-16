@@ -115,11 +115,7 @@ impl ZeroTransferOffsetSettlement {
         Ok(offset)
     }
 
-    pub fn validate(
-        &self,
-        authorities: &AuthoritySet,
-        now: u64,
-    ) -> Result<(), EvmSettlementError> {
+    pub fn validate(&self, authorities: &AuthoritySet, now: u64) -> Result<(), EvmSettlementError> {
         if [
             self.clearing_book_id,
             self.cycle_id,
@@ -303,11 +299,7 @@ impl StablecoinSettlementPlan {
         Ok(plan)
     }
 
-    pub fn validate(
-        &self,
-        authorities: &AuthoritySet,
-        now: u64,
-    ) -> Result<(), EvmSettlementError> {
+    pub fn validate(&self, authorities: &AuthoritySet, now: u64) -> Result<(), EvmSettlementError> {
         if [
             self.clearing_book_id,
             self.cycle_id,
