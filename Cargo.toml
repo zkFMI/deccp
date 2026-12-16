@@ -9,7 +9,7 @@ rust-version = "1.85"
 version = "0.1.0"
 
 [workspace.dependencies]
-zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "11f8d33a9ec932631616cf29eba56fd37536c1ad" }
+zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "50194719bfce5456e241a4818ecfaeedac10791e" }
 deccp-core = { path = "crates/deccp-core" }
 deccp-evm-settlement = { path = "crates/deccp-evm-settlement" }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core", "serde"] }
