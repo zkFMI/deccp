@@ -27,7 +27,7 @@ fn cross_language_foundry_v2_golden_vector_matches_all_elements() {
     let master_seed = keccak256(b"DECCP:PQ-VECTOR-SEED:v2");
     let key_salt = keccak256(b"DECCP:PQ-VECTOR-SALT:v2");
     let msg_digest = keccak256(b"DECCP:PQ-VECTOR-MSG:v2");
-    let vault_addr: [u8; 20] = hex::decode("8F1B1fB0cBCf4C3dF0e2C9e000FFff08c8E7d437")
+    let vault_addr: [u8; 20] = hex::decode("Efb7e4C98b9f82890A1F72b193118bc085e314F5")
         .unwrap()
         .try_into()
         .unwrap();
@@ -42,27 +42,27 @@ fn cross_language_foundry_v2_golden_vector_matches_all_elements() {
 
     assert_eq!(
         hex::encode(tree.merkle_root()),
-        "bd1b2b384086a3bb4375ce1e8f659b1b0e100d70376f19d0bbeac2491445d721"
+        "305221cc8a4204c4cc2726048b63bef8feeaab9cc84ad768339b33ada3d10d8f"
     );
 
     let sig = tree.sign_at_leaf(2, msg_digest).unwrap();
     assert_eq!(sig.wots_sig.len(), WOTS_SIG_BYTES);
     assert_eq!(
         hex::encode(keccak256(&sig.wots_sig)),
-        "a3b107f7dc7e1b39b064b4cc7b0694932b3e426346ab4622655cec39b43e0578"
+        "adfed354ca4a76d5bc0cd796617c05dfc313d17bee8a06cf00326b96ef333299"
     );
     assert_eq!(sig.merkle_proof.len(), 3);
     assert_eq!(
         hex::encode(sig.merkle_proof[0]),
-        "5b5820112b37c1951aa00ae07257280d74c1f81551db92b3bab0f5a8c326bec3"
+        "b5cdd2698439647f1b009d7b1769425b62f9494e1da3fefa80c3b5be214dd1c4"
     );
     assert_eq!(
         hex::encode(sig.merkle_proof[1]),
-        "10ea1a3c9dba5b3899632967c8b49c3c602a71efd5766565df2dee5b4ce78bc0"
+        "20a770602934e98936fe3fedcd8e3964cc5dc198b42a25b9da1654095156c42e"
     );
     assert_eq!(
         hex::encode(sig.merkle_proof[2]),
-        "693287b3699b405033440b472e4b7cb88abcd24672705d4547c3b3ead25609c2"
+        "269a29341b4bca32e19e67a22c18a90ee31bed8c6631b0a47f7dbd6d6ca623d6"
     );
 
     assert!(verify_wots_merkle(

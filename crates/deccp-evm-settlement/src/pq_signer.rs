@@ -51,9 +51,11 @@ struct LeafJournal {
     leaves: BTreeMap<u32, LeafLifecycleState>,
 }
 
-/// Exclusive RAII lock file preventing concurrent OTS leaf allocation on the same journal.
+/// Kernel-managed exclusive advisory file lock (`File::try_lock()`).
+/// Automatically released by the OS kernel upon process termination or `SIGKILL`,
+/// eliminating stale lock files after crashes while blocking concurrent signers.
 struct ExclusiveFileLock {
-    lock_path: PathBuf,
+    _file: File,
 }
 
 impl ExclusiveFileLock {
@@ -65,25 +67,25 @@ impl ExclusiveFileLock {
             fs::create_dir_all(parent)
                 .map_err(|e| EvmSettlementError::RpcTransport(format!("create lock dir: {e}")))?;
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&lock_path)
             .map_err(|e| {
                 EvmSettlementError::RpcTransport(format!(
-                    "WOTS leaf journal lock already held or unreadable ({}): {e}",
+                    "open WOTS leaf journal lock ({}): {e}",
                     lock_path.display()
                 ))
             })?;
-        let _ = writeln!(file, "pid={}", std::process::id());
-        let _ = file.sync_all();
-        Ok(Self { lock_path })
-    }
-}
-
-impl Drop for ExclusiveFileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        file.try_lock().map_err(|e| {
+            EvmSettlementError::RpcTransport(format!(
+                "WOTS leaf journal lock already held ({}): {e}",
+                lock_path.display()
+            ))
+        })?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -310,9 +312,12 @@ impl DurableWotsSigner {
         fs::rename(&tmp_path, &self.journal_path)
             .map_err(|e| EvmSettlementError::RpcTransport(format!("rename WOTS journal: {e}")))?;
         if let Some(parent) = self.journal_path.parent() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
+            let dir = File::open(parent).map_err(|e| {
+                EvmSettlementError::RpcTransport(format!("open WOTS journal dir for fsync: {e}"))
+            })?;
+            dir.sync_all().map_err(|e| {
+                EvmSettlementError::RpcTransport(format!("fsync WOTS journal dir: {e}"))
+            })?;
         }
         Ok(())
     }

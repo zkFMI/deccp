@@ -44,10 +44,16 @@ contract PqHashVaultFactory {
         vaultInitCodeHash = keccak256(type(PqHashVaultAccount).creationCode);
     }
 
-    /// @notice Predicts the exact deterministic vault address for `deploySalt`.
-    function predictVaultAddress(bytes32 deploySalt) public view returns (address) {
+    /// @notice Computes the deployer-scoped CREATE2 salt preventing mempool salt hijacking.
+    function computeEffectiveSalt(address deployer, bytes32 deploySalt) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked("DECCP:PQ-VAULT-SALT:v1", deployer, deploySalt));
+    }
+
+    /// @notice Predicts the exact deterministic vault address for `(deployer, deploySalt)`.
+    function predictVaultAddress(address deployer, bytes32 deploySalt) public view returns (address) {
+        bytes32 effectiveSalt = computeEffectiveSalt(deployer, deploySalt);
         bytes32 hash = keccak256(
-            abi.encodePacked(bytes1(0xff), address(this), deploySalt, vaultInitCodeHash)
+            abi.encodePacked(bytes1(0xff), address(this), effectiveSalt, vaultInitCodeHash)
         );
         return address(uint160(uint256(hash)));
     }
@@ -74,7 +80,9 @@ contract PqHashVaultFactory {
         );
     }
 
-    /// @notice Deploys a new `PqHashVaultAccount` at `predictVaultAddress(deploySalt)`.
+    /// @notice Deploys a new `PqHashVaultAccount` at `predictVaultAddress(msg.sender, deploySalt)`.
+    ///         Because `msg.sender` is mixed into the CREATE2 salt, no mempool observer can
+    ///         frontrun-hijack or squat another deployer's predicted counterfactual address.
     function deployVault(
         bytes32 deploySalt,
         bytes32 merkleRoot,
@@ -95,7 +103,8 @@ contract PqHashVaultFactory {
             active: true
         });
 
-        vault = new PqHashVaultAccount{salt: deploySalt}();
+        bytes32 effectiveSalt = computeEffectiveSalt(msg.sender, deploySalt);
+        vault = new PqHashVaultAccount{salt: effectiveSalt}();
 
         delete _pending;
         _locked = 1;

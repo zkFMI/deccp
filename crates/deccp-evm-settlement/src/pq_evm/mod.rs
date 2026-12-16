@@ -38,17 +38,20 @@ pub struct PqLegRevealCalldata {
     pub salt: [u8; 32],
 }
 
-/// Deterministic CREATE2 vault address prediction matching
-/// `PqHashVaultFactory.predictVaultAddress(deploySalt)`.
+/// Deterministic deployer-scoped CREATE2 vault address prediction matching
+/// `PqHashVaultFactory.predictVaultAddress(deployer, deploySalt)`.
 pub fn predict_vault_address(
     factory_address: EvmAddress,
+    deployer_address: EvmAddress,
     deploy_salt: [u8; 32],
     vault_init_code_hash: [u8; 32],
 ) -> EvmAddress {
+    let effective_salt =
+        keccak256_concat(&[b"DECCP:PQ-VAULT-SALT:v1", &deployer_address, &deploy_salt]);
     let hash = keccak256_concat(&[
         &[0xff],
         &factory_address,
-        &deploy_salt,
+        &effective_salt,
         &vault_init_code_hash,
     ]);
     let mut addr = [0u8; 20];

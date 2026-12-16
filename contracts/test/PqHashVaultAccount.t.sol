@@ -299,7 +299,7 @@ contract PqHashVaultAccountTest {
         uint64 minDelay,
         uint64 maxWindow
     ) internal returns (PqHashVaultAccount vault, WotsTestHelper.KeyTree memory tree) {
-        address predicted = factory.predictVaultAddress(deploySalt);
+        address predicted = factory.predictVaultAddress(address(this), deploySalt);
         tree = WotsTestHelper.buildTree(seed, keySalt, height, block.chainid, predicted, 0);
         vault = factory.deployVault(deploySalt, tree.root, height, keySalt, minDelay, maxWindow);
         require(address(vault) == predicted, "CREATE2 prediction mismatch");
@@ -421,16 +421,27 @@ contract PqHashVaultAccountTest {
         require(aliceVault.verifyWotsMerkle(newMsg, 0, newSig, newProof), "epoch 1 proof verifies");
     }
 
-    function test_crossVaultDomainSeparationPreventsKeyReuseAcrossVaults() public {
-        // Deploy second vault with identical masterSeed/keySalt — address(this) differs!
+    function test_crossVaultDomainSeparationAndSaltHijackPrevention() public {
+        // 1. Deploy second vault with identical masterSeed/keySalt — address(this) differs!
         bytes32 salt2 = keccak256("deploy-alice-clone");
-        address predicted2 = factory.predictVaultAddress(salt2);
+        address predicted2 = factory.predictVaultAddress(address(this), salt2);
         require(predicted2 != address(aliceVault), "distinct CREATE2 addresses");
 
-        // Even if someone wrongly deploys aliceTree.root to predicted2, signatures fail on vault2!
+        // 2. Mempool salt-hijack attempt: attacker calls deployVault with the EXACT SAME deploySalt!
+        //    Because msg.sender is mixed into effectiveSalt, attacker lands on a DIFFERENT address
+        //    and CANNOT squat or hijack `predicted2`!
+        vm.prank(ATTACKER);
+        PqHashVaultAccount attackerVault = factory.deployVault(
+            salt2, keccak256("attacker-root"), 3, keccak256("attacker-salt"), 2, 100
+        );
+        require(address(attackerVault) != predicted2, "attacker cannot squat deployer predicted address");
+
+        // Honest deployer still deploys cleanly to `predicted2`!
         PqHashVaultAccount vault2 = factory.deployVault(
             salt2, aliceTree.root, 3, aliceTree.keySalt, 2, 100
         );
+        require(address(vault2) == predicted2, "honest deployer gets exact predicted address");
+
         bytes32 msgDigest = keccak256("cross-vault-msg");
         (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(aliceTree, 0, msgDigest);
         require(aliceVault.verifyWotsMerkle(msgDigest, 0, sig, proof), "valid on vault1");
@@ -720,21 +731,21 @@ contract PqHashVaultAccountTest {
         (bytes memory sig, bytes32[] memory proof) = WotsTestHelper.signDigest(tree, 2, msgDigest);
 
         require(
-            address(vecVault) == 0x8F1B1fB0cBCf4C3dF0e2C9e000FFff08c8E7d437,
+            address(vecVault) == 0xEfb7e4C98b9f82890A1F72b193118bc085e314F5,
             "v2 vaultAddress mismatch"
         );
         require(
-            tree.root == 0xbd1b2b384086a3bb4375ce1e8f659b1b0e100d70376f19d0bbeac2491445d721,
+            tree.root == 0x305221cc8a4204c4cc2726048b63bef8feeaab9cc84ad768339b33ada3d10d8f,
             "v2 merkleRoot mismatch"
         );
         require(
-            keccak256(sig) == 0xa3b107f7dc7e1b39b064b4cc7b0694932b3e426346ab4622655cec39b43e0578,
+            keccak256(sig) == 0xadfed354ca4a76d5bc0cd796617c05dfc313d17bee8a06cf00326b96ef333299,
             "v2 wotsSigHash mismatch"
         );
         require(
-            proof[0] == 0x5b5820112b37c1951aa00ae07257280d74c1f81551db92b3bab0f5a8c326bec3 &&
-            proof[1] == 0x10ea1a3c9dba5b3899632967c8b49c3c602a71efd5766565df2dee5b4ce78bc0 &&
-            proof[2] == 0x693287b3699b405033440b472e4b7cb88abcd24672705d4547c3b3ead25609c2,
+            proof[0] == 0xb5cdd2698439647f1b009d7b1769425b62f9494e1da3fefa80c3b5be214dd1c4 &&
+            proof[1] == 0x20a770602934e98936fe3fedcd8e3964cc5dc198b42a25b9da1654095156c42e &&
+            proof[2] == 0x269a29341b4bca32e19e67a22c18a90ee31bed8c6631b0a47f7dbd6d6ca623d6,
             "v2 proof vector mismatch"
         );
         require(vecVault.verifyWotsMerkle(msgDigest, 2, sig, proof), "v2 vector verify failed");
